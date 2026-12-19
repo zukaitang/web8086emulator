@@ -1,12 +1,12 @@
 # 8086 Emulator
 
-<https://daohainam.github.io/emulator-8086-js/>
+<https://daohainam.github.io/web8086emulator/>
 
-A browser-based Intel 8086 CPU emulator with an integrated NASM-compatible assembler, hardware binary decoder, debugger, BIOS and VGA text mode display. Built with React and Vite.
+A browser-based Intel 8086 CPU emulator with an integrated MASM-compatible 8086 assembler, hardware binary decoder, debugger, BIOS and VGA text mode display. Built with React and Vite.
 
 ## Features
 
-- **NASM-compatible assembler** — Write x86 assembly in the browser editor; click **Assemble** to compile directly to machine code and load into RAM. Forward references, full NASM integer expressions, `BYTE`/`WORD` size qualifiers, far `JMP`/`CALL`, and a `CPU` directive
+- **MASM-compatible assembler** — Write x86 assembly in the browser editor; click **Assemble** to compile directly to machine code and load into RAM. Forward references, MASM expressions and data directives, typed operands, far `JMP`/`CALL`, and `END label` entry points
 - **Strict 8086, optional 80186** — The CPU core is a real 8086 (including its quirks and undocumented opcodes). Pick **80186** in the CPU selector, or put `cpu 186` in the source, to enable `PUSHA/POPA`, `ENTER/LEAVE`, `PUSH imm`, `IMUL r,r/m,imm`, `BOUND`, `INS/OUTS` and shifts by an immediate
 - **Hardware X86 binary decoder** — Executes real x86 machine code byte-by-byte from memory using CS:IP, with ModRM, segment overrides, REP prefixes, the trap flag, interrupt shadows and HLT that sleeps until an interrupt
 - **Real BIOS interface** — A BIOS ROM is built into segment F000 at reset. Every `INT n` goes through the interrupt vector table, so programs can hook, chain to and replace BIOS vectors. Services are implemented in JavaScript behind small ROM stubs
@@ -50,62 +50,53 @@ Use `SINGLESTEP_LIMIT=200` for a quick run and `SINGLESTEP_MIN_PASS` to change t
 
 ## Assembly Syntax
 
-The assembler (`src/Assembler8086.js`, with `src/asm/`) is NASM-compatible.
+The assembler (`src/Assembler8086.js`, with `src/asm/`) supports a practical MASM-compatible 8086 subset. It emits a flat binary; it is not a MASM linker and does not create relocatable EXE files.
 
-```nasm
-ORG 100h              ; Set origin (also updates CS:IP at load time)
-
+```asm
+.MODEL TINY
+.CODE
+ORG 100h
 start:
     mov ax, 0B800h
     mov es, ax
     xor di, di
-    mov si, msg           ; msg is defined below: forward references are fine
+    mov si, OFFSET msg
     mov cx, 5
-
-.loop:
+again:
     lodsb
-    mov [es:di], al
+    mov es:[di], al
     inc di
-    mov byte [es:di], 0Eh
+    mov BYTE PTR es:[di], 0Eh
     inc di
-    loop .loop
+    loop again
     hlt
-
-msg db 'Hello'
+msg DB 'Hello', 0
+END start
 ```
 
-**Directives:**
+**Supported MASM directives and operators:**
 
-| Directive | Description |
-|---|---|
-| `ORG addr` / `[ORG addr]` | Set assembly origin and load address |
-| `DB/DW/DD val, ...` | Define data; numbers, expressions, `'char'`, `"string"` (strings pad to the unit size like NASM) |
-| `TIMES n DB/DW/DD ...` or `TIMES n instr` | Repeat; `n` may use `$` (current addr) and `$$` (section base) |
-| `name EQU expr` | Constant; may refer to labels defined later |
-| `RESB/RESW/RESD n` | Reserve zeroed space |
-| `ALIGN n [, db fill]` | Pad to a multiple of `n` (NOP by default) |
-| `CPU 8086` / `CPU 186` | Select the instruction set (186 also switches the emulated CPU) |
-| `BITS 16`, `SECTION`, `GLOBAL`, `EXTERN` | Accepted and ignored (only 16-bit code is supported) |
-| `%define NAME value` | Text substitution. Other `%` directives are rejected |
+- Data/constants: `DB`, `DW`, `DD`, `DUP`, `?`, `EQU`, `OFFSET`, `BYTE/WORD PTR`
+- Layout and CPU: `ORG`, `ALIGN`, `CPU 8086` / `CPU 186`
+- Program organization: `.MODEL`, `.STACK`, `.DATA`, `.CODE`, `name SEGMENT ...` / `name ENDS`, `ASSUME`, `PROC` / `ENDP`, `END label`
+- Expressions: arithmetic, shifts, and MASM word operators `AND`, `OR`, `XOR`, `NOT`, `SHL`, `SHR`; `$` means the current assembly address.
+- Numbers: `0FFh`, `255`, `101b`, `17o`, and character constants.
 
-**Expressions:** `+ - * / // % %% << >> & | ^ ~ ( )`, `$`, `$$`, labels (`.local` labels supported).
-**Number formats:** `0xFF` · `0FFh` · `255` · `0b101` · `101b` · `17o` · `'A'` · `'AB'`.
+Named segments are placed in source order at paragraph boundaries in one image. A segment name in an immediate expression, such as `mov ax, DATA`, evaluates to its paragraph address. `OFFSET label` and memory references to a named data label use the label's offset within its segment. Initialize DS explicitly before accessing data in another segment. `END label` starts execution at the label's CS:IP. `ASSUME` mappings are checked as declarations only; they do not set segment registers. `.MODEL`, `.STACK`, procedures and segment attributes do not invoke a linker, reserve a runtime stack, or create relocations. Unsupported NASM directives and unsupported MASM features are reported as errors.
+
+Data labels carry their declared type, so `mov ax, value` reads a word and `mov ax, OFFSET value` loads its address. For register-indirect memory such as `[BX]`, an instruction's other register operand supplies the size; use `BYTE PTR` or `WORD PTR` when it cannot be inferred.
 
 **Addressing modes** — all standard 8086 modes supported:
 
-```nasm
-mov ax, [bx]          ; register indirect
-mov ax, [bx+si]       ; base + index
-mov ax, [bp+4]        ; base + displacement
-mov ax, [bx+si+10]    ; base + index + displacement
-mov ax, [table+2]     ; direct (table may be defined later)
-mov [es:di], al       ; segment override
-mov word [bx], 0F0Fh  ; size specifier + immediate
-jmp 0:start           ; far jump (also `call far [mem]`, `jmp far seg:off`)
+```asm
+mov ax, [bx]
+mov ax, [bx+si]
+mov ax, [bp+4]
+mov ax, table+2
+mov es:[di], al
+mov WORD PTR [bx], 0F0Fh
+jmp 0:start
 ```
-
-A memory operand without a size that could mean a byte or a word (`mov [x], 5`, `inc [x]`) is an error, as in NASM —
-write `byte`/`word`. The one exception is the legacy form `lea si, label`, still accepted.
 
 ## Supported Instructions
 

@@ -13,12 +13,12 @@ const STATUS_KBD_ENABLED = 0x10;  // bit 4: keyboard not inhibited
  *
  * The host translates browser key events to (ASCII, scan code). The scan codes go through this
  * device so programs that install their own IRQ1 handler see real hardware behaviour; the
- * ASCII/scan pairs in `buffer` only feed the keyboard panel in the UI.
+ * BIOS key pairs live in the BDA. The optional host history in `buffer` is separate.
  */
 class KeyboardDevice extends IODevice {
     constructor() {
         super('Keyboard');
-        this.buffer = [];     // display only. Each entry: { char: number, scan: number }
+        this.buffer = [];     // optional host history. Each entry: { char: number, scan: number }
         this.scanQueue = [];  // scan codes waiting to be read from port 0x60
         this.lastScan = 0;
     }
@@ -27,7 +27,7 @@ class KeyboardDevice extends IODevice {
         return [0x60, 0x64];
     }
 
-    /** Record a key for the UI panel (max 16 entries). */
+    /** Record an optional host key history entry (max 16 entries). */
     enqueue(charCode, scanCode) {
         if (this.buffer.length < OUTPUT_QUEUE_MAX) {
             this.buffer.push({ char: charCode & 0xFF, scan: scanCode & 0xFF });

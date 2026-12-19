@@ -28,19 +28,20 @@ export const resetMachine = (e, { bus, extraServices } = {}) => {
     e.flags = { ZF: 0, SF: 0, CF: 0, OF: 0, DF: 0, IF: 1, AF: 0, PF: 0, TF: 0 };
     e.halted = false;
     e.inhibitIRQ = false;
+    e.lastAlu = null;
     e.fault = null;
     if (bus) bus.reset();
     return e;
 };
 
-/** Start a flat program at CS:IP = 0000:origin (DOS .COM style, as Assemble does). */
-export const startProgram = (e, bytes, origin) => {
+/** Load a flat image at loadOrigin and start at entryIP (defaults to loadOrigin, DOS .COM style). */
+export const startProgram = (e, bytes, loadOrigin, entryIP = loadOrigin, entryCS = 0) => {
     for (let i = 0; i < bytes.length; i++) {
-        const a = origin + i;
+        const a = loadOrigin + i;
         if (a < e.mem.length) e.mem[a] = bytes[i];
     }
-    e.reg.CS = 0x0000;
-    e.reg.IP = origin;
+    e.reg.CS = entryCS & 0xFFFF;
+    e.reg.IP = entryIP;
 };
 
 /** Load sector 0 of the hard disk at 0000:7C00 and start it with DL = boot drive, like a BIOS boot. */

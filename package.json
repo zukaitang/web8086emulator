@@ -1,5 +1,5 @@
 {
-  "name": "emulator-8086-js",
+  "name": "web8086emulator",
   "private": true,
   "version": "0.0.0",
   "type": "module",

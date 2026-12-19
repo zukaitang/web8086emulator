@@ -1,8 +1,8 @@
 /**
- * 8086 / 80186 assembler — NASM-compatible subset (vanilla JavaScript).
+ * 8086 / 80186 assembler — MASM-compatible teaching subset (vanilla JavaScript).
  *
  * Pipeline:
- *   preprocess  %define substitution (other % directives are rejected, never silently dropped)
+ *   preprocess  validate MASM source (NASM preprocessor directives are rejected)
  *   pass 1      parse every line, lay out addresses, build the symbol table. Operands keep their
  *               expression ASTs; a symbol that is not defined yet makes the operand `unresolved`,
  *               which always selects the wide (16-bit) encoding so sizes never change later.
@@ -10,8 +10,8 @@
  *               until no jump changes (monotone, so it terminates).
  *   pass 2      resolve all expressions against the final symbol table and encode.
  *
- * Features: labels (local `.x`), EQU (forward references allowed), `$` / `$$`, full NASM integer
- * expressions, DB/DW/DD, TIMES, RESB/RESW/RESD, ALIGN, ORG, `CPU 8086|186`, REP/LOCK prefixes,
+ * Features: labels, EQU (forward references allowed), `$`, MASM expressions, DB/DW/DD/DUP,
+ * segments/ASSUME/PROC, ALIGN, ORG, `CPU 8086|186`, REP/LOCK prefixes,
  * segment overrides, BYTE/WORD/DWORD/FAR/SHORT/NEAR qualifiers, far JMP/CALL.
  *
  * After `assemble()`: `origin` = load address, `cpu` = CPU level the program needs ('8086' | '186'),
@@ -27,8 +27,9 @@ const NOP_OPCODE = 0x90;
 const LABEL_RE = /^\.?[A-Za-z_?@][A-Za-z0-9_.?@$#~]*$/;
 const SEGMENT_NAMES = ['ES', 'CS', 'SS', 'DS'];
 const PREFIX_MNEMONICS = new Set(['REP', 'REPE', 'REPZ', 'REPNE', 'REPNZ', 'LOCK']);
-const DIRECTIVES = new Set(['ORG', '.ORG', 'DB', 'DW', 'DD', 'TIMES', 'EQU', 'RESB', 'RESW', 'RESD', 'ALIGN',
-    'SECTION', 'SEGMENT', 'BITS', 'GLOBAL', 'EXTERN', 'CPU']);
+const DIRECTIVES = new Set(['ORG', 'DB', 'DW', 'DD', 'EQU', 'ALIGN', 'SEGMENT', 'ENDS', 'ASSUME', 'PROC', 'ENDP',
+    'END', 'MODEL', 'STACK', 'DATA', 'CODE', 'CPU']);
+const DATA_UNITS = { DB: 1, DW: 2, DD: 4 };
 const MEM_RM = { 'BX+SI': 0, 'BX+DI': 1, 'BP+SI': 2, 'BP+DI': 3, 'SI': 4, 'DI': 5, 'BP': 6, 'BX': 7 };
 const SEG_PREFIX = { ES: 0x26, CS: 0x2E, SS: 0x36, DS: 0x3E };
 
@@ -86,12 +87,15 @@ class Assembler8086 {
     constructor() {
         this.symbolTable = new Map();
         this.lines = [];
-        this.defines = new Map();
         this.warnings = [];
         this.currentGlobalLabel = '';
         this.sectionBase = 0;
         this.origin = 0;
         this.cpu = '8086';
+        this.entry = null;
+        this.entryCS = 0;
+        this.entryIP = 0;
+        this.dataSymbols = new Map();
         this.qualify = (name) => (name.startsWith('.') ? this.currentGlobalLabel + name : name);
     }
 
@@ -108,7 +112,6 @@ class Assembler8086 {
         this.defaultOrigin = options.origin ?? 0;
         this.startCpu = normalizeCpu(options.cpu ?? '8086');
         this.warnings = [];
-        this.defines = new Map();
         const source = this.preprocess(sourceCode);
 
         const longJumps = new Set();
@@ -118,46 +121,122 @@ class Assembler8086 {
             if (!this.relax(longJumps)) break;
             if (pass > maxPasses) throw new Error('Assembly failed: jump sizes did not converge');
         }
-        return this.pass2();
+        const binary = this.pass2();
+        this.entry = this.endLabel ? this.symbolTable.get(this.endLabel) : this.origin;
+        if (this.entry === undefined) throw new Error(`[Line ${this.endLine}] END references undefined entry '${this.endLabel}'`);
+        const entryBase = this.symbolSegments.get(this.endLabel) ?? 0;
+        this.entryCS = entryBase >>> 4;
+        this.entryIP = this.entry - entryBase;
+        return binary;
     }
 
-    // ------------------------------------------------------------------ preprocessor
+    // ------------------------------------------------------------------ MASM source validation
     preprocess(sourceCode) {
+        this.endLabel = null;
+        this.endLine = null;
+        const raw = sourceCode.replace(/\r/g, '').split('\n');
+        const declaredSegments = new Set();
+        const dataSymbols = new Map();
+        for (const line of raw) {
+            const text = stripComment(line).trim();
+            let m = /^([\w?$@.]+)\s+SEGMENT\b/i.exec(text);
+            if (m) declaredSegments.add(m[1].toUpperCase());
+            if (/^\.DATA\b/i.test(text)) declaredSegments.add('DATA');
+            if (/^\.CODE\b/i.test(text)) declaredSegments.add('CODE');
+            if (/^\.STACK\b/i.test(text)) declaredSegments.add('STACK');
+            if (/^\.MODEL\b/i.test(text)) declaredSegments.add('DGROUP');
+            m = /^([\w?$@.]+):?\s+(DB|DW|DD)\b/i.exec(text);
+            if (m) dataSymbols.set(m[1].toUpperCase(), DATA_UNITS[m[2].toUpperCase()] * 8);
+        }
+        this.dataSymbols = dataSymbols;
+        this.declaredSegments = declaredSegments;
         const out = [];
-        sourceCode.split('\n').forEach((rawLine, i) => {
-            const line = rawLine.replace(/\r$/, '');
-            const trimmed = line.trim();
-            if (trimmed.startsWith('%')) {
-                const word = trimmed.split(/\s+/)[0].toLowerCase();
-                if (word !== '%define') {
-                    throw new Error(`[Line ${i + 1}] Unsupported preprocessor directive '${word}' (only %define is available)`);
-                }
-                const rest = stripComment(trimmed.substring(7)).trim();
-                const sp = rest.search(/\s/);
-                const name = sp === -1 ? rest : rest.substring(0, sp);
-                this.defines.set(name, sp === -1 ? '' : rest.substring(sp + 1).trim());
-                out.push('');
-                return;
+        let activeSegment = null;
+        let activeSegmentLine = 0;
+        raw.forEach((line, i) => {
+            const clean = stripComment(line).trim();
+            if (!clean) { out.push(''); return; }
+            if (clean.startsWith('%')) throw new Error(`[Line ${i + 1}] NASM preprocessor directives are not supported; use MASM syntax`);
+            if (/^\.[A-Za-z_][\w.$?@]*\s*:/.test(clean)) throw new Error(`[Line ${i + 1}] NASM-style local labels are not supported; use a MASM label`);
+            let m;
+            if ((m = /^([\w?$@.]+)\s+SEGMENT(?:\s+.*)?$/i.exec(clean))) {
+                if (activeSegment) throw new Error(`[Line ${i + 1}] SEGMENT '${activeSegment}' was not closed with ENDS`);
+                activeSegment = m[1].toUpperCase(); activeSegmentLine = i + 1; out.push(`__SEGMENT ${activeSegment}`); return;
             }
-            let text = line;
-            for (const [name, value] of this.defines) {
-                if (text.includes(name)) {
-                    text = text.replace(new RegExp('\\b' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g'), value);
-                }
+            if ((m = /^([\w?$@.]+)\s+ENDS\s*$/i.exec(clean))) {
+                if (!activeSegment || activeSegment !== m[1].toUpperCase()) throw new Error(`[Line ${i + 1}] ENDS '${m[1]}' does not match the open segment`);
+                activeSegment = null; out.push('__ENDS'); return;
             }
-            out.push(text);
+            if ((m = /^ASSUME\s+(.+)$/i.exec(clean))) {
+                for (const item of splitTopLevel(m[1], ',')) {
+                    const pair = /^([A-Za-z]+)\s*:\s*([\w?$@.]+)$/i.exec(item);
+                    if (!pair || !['CS', 'DS', 'ES', 'SS'].includes(pair[1].toUpperCase())) throw new Error(`[Line ${i + 1}] Invalid ASSUME mapping '${item}'`);
+                    const target = pair[2].toUpperCase();
+                    if (target !== 'NOTHING' && !declaredSegments.has(target)) throw new Error(`[Line ${i + 1}] ASSUME references unknown segment '${pair[2]}'`);
+                }
+                out.push(''); return;
+            }
+            if (/^\.(MODEL|STACK|DATA|CODE)\b/i.test(clean)) { out.push(''); return; }
+            if (/^(MODEL|STACK)\b/i.test(clean)) { out.push(''); return; }
+            if ((m = /^([\w?$@.]+)\s+(PROC)\b(?:.*)$/i.exec(clean))) { out.push(`${m[1]}:`); return; }
+            if (/^ENDP\b/i.test(clean) || /^[\w?$@.]+\s+ENDP\b/i.test(clean)) { out.push(''); return; }
+            if ((m = /^END(?:\s+([\w?$@.]+))?\s*$/i.exec(clean))) { this.endLabel = m[1]?.toUpperCase() ?? null; this.endLine = i + 1; out.push(''); return; }
+            if ((m = /^([\w?$@.]+)\s+(DB|DW|DD)\b\s*(.*)$/i.exec(clean))) {
+                out.push(`${m[1]}: ${m[2]} ${m[3]}`); return;
+            }
+            if (/\b(?:TIMES|RESB|RESW|RESD|BITS|SECTION|GLOBAL|EXTERN)\b/i.test(clean) || /^\[(?:ORG|BITS)\b/i.test(clean)) {
+                throw new Error(`[Line ${i + 1}] NASM-only syntax is not supported`);
+            }
+            if (clean.includes('$$')) throw new Error(`[Line ${i + 1}] '$$' is NASM syntax; use '$' and a label for the segment base`);
+            out.push(line);
         });
+        if (activeSegment) throw new Error(`[Line ${activeSegmentLine}] Unclosed MASM segment '${activeSegment}'`);
         return out.join('\n');
     }
 
+    expandDup(text, unit, lineNo, here) {
+        const source = text.trim();
+        let depth = 0; let quote = ''; let dupAt = -1; let open = -1;
+        for (let i = 0; i < source.length; i++) {
+            const c = source[i];
+            if (quote) { if (c === quote) quote = ''; continue; }
+            if (c === "'" || c === '"') { quote = c; continue; }
+            if (c === '(') depth++;
+            else if (c === ')') depth--;
+            if (depth === 0 && /^DUP\s*\(/i.test(source.slice(i))) {
+                dupAt = i; open = i + source.slice(i).match(/^DUP\s*\(/i)[0].lastIndexOf('('); break;
+            }
+        }
+        if (dupAt < 0) return source;
+        const countText = source.slice(0, dupAt).trim();
+        const count = this.requireNow(countText, here, 'DUP count');
+        if (!Number.isInteger(count) || count < 0 || count > 65536) throw new Error(`[Line ${lineNo}] Invalid or excessive DUP count '${countText}'`);
+        depth = 1; quote = ''; let end = open + 1;
+        for (; end < source.length && depth; end++) {
+            const c = source[end];
+            if (quote) { if (c === quote) quote = ''; continue; }
+            if (c === "'" || c === '"') quote = c;
+            else if (c === '(') depth++;
+            else if (c === ')') depth--;
+        }
+        if (depth) throw new Error(`[Line ${lineNo}] Missing ')' in DUP initializer`);
+        if (source.slice(end).trim()) throw new Error(`[Line ${lineNo}] Unexpected text after DUP initializer`);
+        const inner = splitTopLevel(source.slice(open + 1, end - 1), ',')
+            .map((item) => item.trim() === '?' ? '0' : this.expandDup(item, unit, lineNo, here)).join(', ');
+        return Array(count).fill(inner).join(', ');
+    }
+
     // ------------------------------------------------------------------ expressions
-    makeExpr(text, here) {
-        return { ast: parseExpression(text, this.qualify), here, base: this.sectionBase };
+    makeExpr(text, here, segmentOffset = false) {
+        return { ast: parseExpression(text, this.qualify), here, base: this.sectionBase, segmentOffset };
     }
 
     /** Evaluate a stored expression against the symbol table as it is *now*. */
     evalExpr(expr) {
-        return evaluate(expr.ast, { lookup: (n) => this.symbolTable.get(n), here: expr.here, base: expr.base });
+        return evaluate(expr.ast, { lookup: (n) => {
+            const value = this.symbolTable.get(n);
+            return value === undefined ? undefined : value - (expr.segmentOffset ? (this.symbolSegments.get(n) ?? 0) : 0);
+        }, here: expr.here, base: expr.base });
     }
 
     /** Evaluate and require every symbol to be known (pass 2). */
@@ -177,28 +256,42 @@ class Assembler8086 {
         if (!s) throw new Error('Missing operand');
         let size = null;
         let hint = null;
+        const isOffset = /^OFFSET\b/i.test(s);
+        if (isOffset) s = s.replace(/^OFFSET\s+/i, '');
+        let needsPtr = false; let sawPtr = false;
         for (;;) {
             const m = /^(BYTE|WORD|DWORD|SHORT|NEAR|FAR|PTR)\b\s*/i.exec(s);
             if (!m) break;
             const kw = m[1].toUpperCase();
-            if (kw === 'BYTE') size = 8;
-            else if (kw === 'WORD') size = 16;
-            else if (kw === 'DWORD') size = 32;
+            if (kw === 'BYTE') { size = 8; needsPtr = true; }
+            else if (kw === 'WORD') { size = 16; needsPtr = true; }
+            else if (kw === 'DWORD') { size = 32; needsPtr = true; }
             else if (kw === 'FAR') { size = 32; hint = 'far'; }
             else if (kw === 'SHORT' || kw === 'NEAR') hint = kw.toLowerCase();
+            else if (kw === 'PTR') sawPtr = true;
             s = s.slice(m[0].length);
         }
+        if (needsPtr && !sawPtr) throw new Error('MASM size operator requires PTR (for example, WORD PTR [BX])');
 
         let prefix = 0;
         const segMatch = /^(CS|DS|ES|SS)\s*:\s*(\[.*\])$/i.exec(s);
         if (segMatch) { prefix = SEG_PREFIX[segMatch[1].toUpperCase()]; s = segMatch[2]; }
 
         if (s.startsWith('[') && s.endsWith(']')) {
-            return { type: 'mem', mem: this.parseMemory(s.slice(1, -1), size, prefix, here), hint };
+            const inner = s.slice(1, -1);
+            const dataName = /^\s*([A-Za-z_?$@.][\w?$@.]*)/.exec(inner)?.[1]?.toUpperCase();
+            const inferred = this.dataSymbols.get(dataName);
+            return { type: 'mem', mem: this.parseMemory(inner, size ?? inferred ?? null, prefix, here), hint };
         }
 
         const reg = REGISTERS[s.toUpperCase()];
         if (reg) return { type: reg.isSegment ? 'sreg' : (reg.size === 8 ? 'reg8' : 'reg16'), reg };
+
+        const dataName = /^([A-Za-z_?$@.][\w?$@.]*)/.exec(s)?.[1]?.toUpperCase();
+        const dataSize = this.dataSymbols.get(dataName);
+        if (dataSize && !isOffset) {
+            return { type: 'mem', mem: this.parseMemory(s, size ?? dataSize, prefix, here), hint };
+        }
 
         const colon = indexOfTopLevel(s, ':');
         if (colon !== -1) {
@@ -207,7 +300,7 @@ class Assembler8086 {
             return { type: 'farptr', segExpr: seg, offExpr: off, seg: { value: 0 }, off: { value: 0 }, hint };
         }
 
-        const expr = this.makeExpr(s, here);
+        const expr = this.makeExpr(s, here, isOffset);
         const r = this.evalExpr(expr);
         return { type: 'imm', expr, value: r.value, unresolved: r.unresolved, hint };
     }
@@ -251,7 +344,7 @@ class Assembler8086 {
 
         let expr = null; let dispValue = 0; let unresolved = false;
         if (dispTerms.length > 0) {
-            expr = this.makeExpr(dispTerms.join(''), here);
+            expr = this.makeExpr(dispTerms.join(''), here, true);
             const r = this.evalExpr(expr);
             dispValue = r.value; unresolved = r.unresolved;
         }
@@ -286,6 +379,8 @@ class Assembler8086 {
     pass1(source, longJumps) {
         const rawLines = source.split('\n');
         this.symbolTable.clear();
+        this.symbolSegments = new Map();
+        this.currentSegmentBase = null;
         this.lines = [];
         this.currentGlobalLabel = '';
         this.sectionBase = this.defaultOrigin;
@@ -302,14 +397,15 @@ class Assembler8086 {
             let cleaned = stripComment(rawLines[i]).trim();
             if (!cleaned) continue;
             try {
-                // Bracketed directives: [ORG ...] [BITS 16]
-                if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
-                    const inner = cleaned.slice(1, -1).trim();
-                    if (/^ORG\b/i.test(inner)) cleaned = inner;
-                    else if (/^BITS\b/i.test(inner)) { this.checkBits(inner.slice(4)); continue; }
-                    else continue;
+                const segment = /^__SEGMENT\s+([\w?$@.]+)$/i.exec(cleaned);
+                if (segment) {
+                    const padding = (16 - (addr & 15)) & 15;
+                    if (padding) emitLine({ src: lineNo, offset: addr, size: padding, emit: () => new Array(padding).fill(0) });
+                    this.currentSegmentBase = addr;
+                    this.defineSymbol(segment[1].toUpperCase(), addr >>> 4, lineNo);
+                    continue;
                 }
-
+                if (cleaned === '__ENDS') { this.currentSegmentBase = null; continue; }
                 // Label (with or without colon)
                 let label = null;
                 const colonIdx = cleaned.indexOf(':');
@@ -343,7 +439,10 @@ class Assembler8086 {
                 if (label) {
                     labelKey = label.startsWith('.') ? this.currentGlobalLabel + label.toUpperCase() : label.toUpperCase();
                     if (!label.startsWith('.')) this.currentGlobalLabel = label.toUpperCase();
-                    if (mnemonic !== 'EQU') this.defineSymbol(labelKey, addr, lineNo);
+                    if (mnemonic !== 'EQU') {
+                        this.defineSymbol(labelKey, addr, lineNo);
+                        if (this.currentSegmentBase !== null) this.symbolSegments.set(labelKey, this.currentSegmentBase);
+                    }
                 }
                 if (!mnemonic) continue;
 
@@ -358,6 +457,14 @@ class Assembler8086 {
 
                 if (mnemonic === 'ORG' || mnemonic === '.ORG') {
                     const v = this.requireNow(rest, addr, 'ORG');
+                    if (v < addr && this.lines.length > 0) {
+                        throw new Error(`ORG ${v.toString(16)}h moves backward over emitted bytes in the flat image`);
+                    }
+                    if (v > addr && this.lines.length > 0) {
+                        const gap = v - addr;
+                        emitLine({ src: lineNo, offset: addr, size: gap, text: `ORG padding to ${v.toString(16)}h`,
+                            emit: () => new Array(gap).fill(0) });
+                    }
                     addr = v;
                     this.sectionBase = v;
                     if (this.lines.length === 0) this.origin = v;
@@ -368,8 +475,7 @@ class Assembler8086 {
                     if (CPU_LEVEL[this.curCpu] > CPU_LEVEL[this.cpu]) this.cpu = this.curCpu;
                     continue;
                 }
-                if (mnemonic === 'BITS') { this.checkBits(rest); continue; }
-                if (['SECTION', 'SEGMENT', 'GLOBAL', 'EXTERN'].includes(mnemonic)) continue;
+                if (mnemonic === 'SEGMENT' || mnemonic === 'ENDS') throw new Error(`Segment declaration must use 'name ${mnemonic}' form`);
 
                 if (mnemonic === 'ALIGN') {
                     const [alignText, fillText] = splitTopLevel(rest, ',');
@@ -478,7 +584,10 @@ class Assembler8086 {
         const unit = mnemonic === 'DB' ? 1 : mnemonic === 'DW' ? 2 : 4;
         const items = [];
         let size = 0;
-        for (const arg of this.splitOperands(rest)) {
+        for (const rawArg of this.splitOperands(rest)) {
+            const expanded = this.expandDup(rawArg, unit, lineNo, addr);
+            for (const arg of this.splitOperands(expanded)) {
+            if (arg.trim() === '?') { items.push({ bytes: new Array(unit).fill(0) }); size += unit; continue; }
             const str = pureString(arg);
             if (str) {
                 const bytes = [...str];
@@ -489,8 +598,9 @@ class Assembler8086 {
                 items.push({ expr: this.makeExpr(arg, addr), text: arg });
                 size += unit;
             }
+            }
         }
-        if (items.length === 0) throw new Error(`${mnemonic} needs at least one value`);
+        if (!rest.trim()) throw new Error(`${mnemonic} needs at least one value`);
         return {
             src: lineNo, offset: addr, size,
             emit: (ctx) => {
@@ -513,6 +623,9 @@ class Assembler8086 {
             throw new Error(`Unknown instruction or directive '${mnemonic}'`);
         }
         const operands = this.splitOperands(operandText).map((t) => this.parseOperand(t, addr));
+        const registerSize = operands.find((o) => o.type === 'reg8' || o.type === 'reg16')?.reg.size;
+        if (registerSize) operands.filter((o) => o.type === 'mem' && o.mem.size === null)
+            .forEach((o) => { o.mem.size = registerSize; });
         const rule = findRule(mnemonic, operands, this.curCpu);
         if (!rule) throw new Error(`Unsupported opcode or syntax error: ${mnemonic} ${operandText}`.trim());
 

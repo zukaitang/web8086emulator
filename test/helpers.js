@@ -16,12 +16,12 @@ export const makeEngine = (over = {}) => {
 /** Engine with the BIOS ROM, IVT and BDA installed (what Assemble / Reset give the app). */
 export const makeMachine = (over = {}) => resetMachine(makeEngine(over));
 
-/** Assemble `src` and load it as a program on a fresh machine (CS:IP = 0000:origin). */
+/** Assemble `src` and load its flat image at `origin`, starting at the resolved `entry`. */
 export const loadProgram = (src, options = {}) => {
     const asm = new Assembler8086();
     const bin = asm.assemble(src, options);
     const e = makeMachine();
-    startProgram(e, bin, asm.origin);
+    startProgram(e, bin, asm.origin, asm.entryIP, asm.entryCS);
     return { e, asm, bin };
 };
 
@@ -72,8 +72,7 @@ export const assembleAndRun = (src, setup, maxSteps = 10000) => {
     const asm = new Assembler8086();
     const bin = asm.assemble(src);
     const e = makeEngine();
-    e.mem.set(bin, asm.origin);
-    e.reg.IP = asm.origin;
+    startProgram(e, bin, asm.origin, asm.entryIP, asm.entryCS);
     if (setup) setup(e);
     for (let i = 0; i < maxSteps; i++) {
         if (!executeStep(e, {})) return e;

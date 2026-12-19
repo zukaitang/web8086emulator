@@ -9,46 +9,46 @@ ORG 100h
     xor ax, ax
     mov es, ax
     cli
-    mov word [es:9*4], kbd_isr      ; INT 9 = IRQ1 = keyboard
+    mov word PTR [es:9*4], kbd_isr      ; INT 9 = IRQ1 = keyboard
     mov [es:9*4+2], cs
-    in al, 0x21                     ; PIC interrupt mask register
-    and al, 0xFD                    ; clear bit 1: unmask IRQ1
-    out 0x21, al
+    in al, 21h                     ; PIC interrupt mask register
+    and al, 0FDh                    ; clear bit 1: unmask IRQ1
+    out 21h, al
     sti
 
-    mov si, waiting
+    mov si, OFFSET waiting
     call print
 
 wait_for_key:
     hlt                             ; sleep until an interrupt arrives
-    cmp byte [scan], 0
+    cmp byte PTR [scan], 0
     je wait_for_key                 ; woken by something else: sleep again
 
-    mov si, got_key
+    mov si, OFFSET got_key
     call print
     cli
     hlt                             ; IF = 0: nothing can wake the CPU, the emulator stops
 
 kbd_isr:
     push ax
-    in al, 0x60                     ; scan code from the keyboard controller
-    test al, 0x80                   ; bit 7 = key release, ignore
-    jnz .done
+    in al, 60h                     ; scan code from the keyboard controller
+    test al, 80h                   ; bit 7 = key release, ignore
+    jnz kbd_done
     mov [cs:scan], al
-.done:
-    mov al, 0x20                    ; end of interrupt
-    out 0x20, al
+kbd_done:
+    mov al, 20h                    ; end of interrupt
+    out 20h, al
     pop ax
     iret
 
 print:                              ; print the zero-terminated string at DS:SI
     lodsb
     cmp al, 0
-    je .end
-    mov ah, 0x0E
+    je print_end
+    mov ah, 0Eh
     int 10h
     jmp print
-.end:
+print_end:
     ret
 
 scan    db 0

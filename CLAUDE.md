@@ -23,7 +23,7 @@ This is an Intel 8086 processor emulator with a web-based IDE and debugger, buil
 - `src/App.jsx` — all UI components, state management, run loop, keyboard handling
 - `src/CPU8086.js` — the CPU core: binary decoder (`executeBinaryStep`), `executeStep` (halt / trap flag / interrupt shadow / IRQ delivery), memory helpers, flags, `createEngine`
 - `src/Machine.js` — `resetMachine` (the one reset path for Reset/Assemble/Boot), `startProgram`, `bootFromDisk`
-- `src/Assembler8086.js` + `src/asm/` — two-pass NASM-compatible assembler (`expression.js` = expression parser, `instructions.js` = instruction table)
+- `src/Assembler8086.js` + `src/asm/` — two-pass MASM-compatible assembler (`expression.js` = expression parser, `instructions.js` = instruction table)
 - `src/bios/` — BIOS: `rom.js` (ROM image + IVT), `bda.js` (BIOS Data Area), `int10.js` `int13.js` `int16.js` `misc.js` (INT 11h/12h/15h/1Ah, default handlers)
 - `src/devices/` — I/O bus and devices (8259 PIC, keyboard controller, speaker, virtual disk)
 - `test/` — Vitest suites; `test/singlestep.js` runs the SingleStepTests/8086 hardware vectors
@@ -61,12 +61,12 @@ Unused vectors point at a dummy IRET (`F000:FF53`); vectors 08h–0Fh acknowledg
 
 ### Assembly Flow
 
-1. User writes NASM-compatible x86 assembly in the `CodeEditor`
+1. User writes MASM-compatible 8086 assembly in the `CodeEditor`
 2. Clicking **Assemble** calls `assemble()` in `App.jsx`, which:
    - Reads the **ORG (Origin)** input field and the **CPU** selector as *fallbacks*
    - Calls `assembler.assemble(code, { origin: fallbackOrg, cpu })` → returns a `Uint8Array`
-   - Reads the real load address from `assembler.origin` and the required CPU level from `assembler.cpu` — an `ORG` / `cpu` directive in the source wins. These are **never** re-derived by regex-matching the source text; the assembler is the single source of truth.
-   - Calls `resetMachine` (via `resetCPU`), then `startProgram(e, binary, origin)` → `CS = 0x0000`, `IP = origin`
+   - Reads the load origin from `assembler.origin`, startup IP from `assembler.entry` (`END label` overrides the origin), and required CPU level from `assembler.cpu` — source declarations are authoritative. These are **never** re-derived by regex-matching the source text; the assembler is the single source of truth.
+   - Calls `resetMachine` (via `resetCPU`), then loads at `assembler.origin` and starts at `assembler.entry` → `CS = 0x0000`, `IP = assembler.entry`
    - Sets `eng.cpuModel = assembler.cpu` and logs `assembler.warnings`
 3. The user can then **Run** or **Step** through the binary decoder
 
@@ -92,16 +92,17 @@ const assembler = new Assembler8086();
 const binary = assembler.assemble(sourceCode);                          // Uint8Array
 const binary2 = assembler.assemble(src, { origin: 0x100, cpu: '186' }); // fallbacks when the source has no ORG / cpu directive
 assembler.origin;    // address the emitted bytes belong at — load them here
+assembler.entry;     // startup IP; END label overrides the origin
 assembler.cpu;       // '8086' | '186': CPU level the program needs
 assembler.warnings;  // non-fatal diagnostics, e.g. an immediate that does not fit its operand
 ```
 
-Pipeline: preprocess (`%define` only; other `%` directives are errors) → **pass 1** (layout + symbol table; operand expressions stay symbolic, a not-yet-defined symbol makes the operand `unresolved` which always selects the wide 16-bit encoding) → **relaxation** (short `JMP`s that do not reach become near; pass 1 repeats until nothing changes) → **pass 2** (resolve expressions, encode, verify sizes).
+Pipeline: preprocess (MASM statement normalization; NASM-only directives are errors) → **pass 1** (layout + symbol table; operand expressions stay symbolic, a not-yet-defined symbol makes the operand `unresolved` which always selects the wide 16-bit encoding) → **relaxation** (short `JMP`s that do not reach become near; pass 1 repeats until nothing changes) → **pass 2** (resolve expressions, encode, verify sizes).
 
-- Instruction table in `src/asm/instructions.js`: ordered rules per mnemonic with operand classes (`rm8`, `rm16`, `m8`, `m16`, `m32`, `moff16`, `imm`, `one`, ...) and `enc` functions; `cpu: '186'` gates 186 rules; an unsized memory operand that could be a byte or a word is an **error** (NASM behaviour). `size` is derived from `enc`, so size and encoding cannot drift.
-- Expressions in `src/asm/expression.js`: NASM operators, `$`/`$$`, labels, `.local` labels; no `eval`/`Function`.
+- Instruction table in `src/asm/instructions.js`: ordered rules per mnemonic with operand classes (`rm8`, `rm16`, `m8`, `m16`, `m32`, `moff16`, `imm`, `one`, ...) and `enc` functions; `cpu: '186'` gates 186 rules; an unsized memory operand that could be a byte or a word is an **error** (MASM data-type inference). `size` is derived from `enc`, so size and encoding cannot drift.
+- Expressions in `src/asm/expression.js`: MASM operators and numeric formats, `$`, labels and typed data symbols; no `eval`/`Function`.
 - Symbols are case-insensitive (stored upper-case); duplicates are errors.
-- `origin` is the `ORG` in effect when the first byte was emitted, or `options.origin` when the source declares no `ORG`. Read it after every `assemble()` call.
+- `origin` is the `ORG` in effect when the first byte was emitted, or `options.origin` when the source declares no `ORG`. Read both after every `assemble()` call.
 
 ### VGA Display
 
@@ -131,7 +132,7 @@ Keys are handled by one handler on the root element and only when focus is insid
 
 ### UI Language
 
-Internal comments and some UI labels are in Vietnamese. The default demo program (`DEFAULT_CODE`) is a NASM-compatible "Hello 8086" example that writes colored characters directly to VGA VRAM.
+Internal comments and some UI labels are in Vietnamese. The default demo program (`DEFAULT_CODE`) is a MASM-compatible "Hello 8086" example that writes colored characters directly to VGA VRAM.
 
 ### BIOS Interrupt simulation
 

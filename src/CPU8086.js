@@ -83,6 +83,7 @@ const createEngine = (over = {}) => ({
     cpuModel: '8086',
     halted: false,
     inhibitIRQ: false,
+    lastAlu: null,
     hle: [],
     ...over,
 });
@@ -105,6 +106,25 @@ const aluCompute = (op, dst, src, isWord, cfIn) => {
     else                 { raw = dst ^ src; }
     const res = raw & mask;
     return { res, write: op !== 7, CF, OF, AF, ZF: res === 0 ? 1 : 0, SF: (res & signBit) ? 1 : 0, PF: PARITY_TABLE[res & 0xFF] };
+};
+
+// Debugger history is separate from the arithmetic and is never used by the CPU.
+const ALU_NAMES = ['ADD', 'OR', 'ADC', 'SBB', 'AND', 'SUB', 'XOR', 'CMP'];
+const SHIFT_NAMES = ['ROL', 'ROR', 'RCL', 'RCR', 'SHL', 'SHR', 'SHL', 'SAR'];
+const recordAlu = (e, operation, lhs, rhs, isWord, result, carry = null) => {
+    const entry = e.lastAlu || (e.lastAlu = {});
+    entry.operation = operation;
+    entry.lhs = lhs;
+    entry.rhs = rhs;
+    entry.bits = isWord ? 16 : 8;
+    entry.result = result & (isWord ? 0xFFFF : 0xFF);
+    entry.carry = carry;
+};
+const executeAlu = (e, op, dst, src, isWord, name = ALU_NAMES[op]) => {
+    const carry = e.flags.CF;
+    const r = aluCompute(op, dst, src, isWord, carry);
+    recordAlu(e, name, dst, src, isWord, r.res, op === 2 || op === 3 ? carry : null);
+    return r;
 };
 
 // Apply an ALU result's flag set to engine flags.
@@ -273,8 +293,8 @@ const executeBinaryStep = (e, ctx) => {
     if (op === 0x0F && !is186) { e.reg.CS = pop16(e); return true; } // POP CS (8086 only)
 
     // INC/DEC preserve CF; set OF/AF/SF/ZF/PF.
-    if (op >= 0x40 && op <= 0x47) { const r=op-0x40; const orig=getReg16(r); const v=(orig+1)&0xFFFF; setReg16(r,v); updFlags(v,true); e.flags.OF=orig===0x7FFF?1:0; e.flags.AF=computeAF(orig,1,orig+1); e.flags.PF=calcParity(v); return true; } // INC r16
-    if (op >= 0x48 && op <= 0x4F) { const r=op-0x48; const orig=getReg16(r); const v=(orig-1)&0xFFFF; setReg16(r,v); updFlags(v,true); e.flags.OF=orig===0x8000?1:0; e.flags.AF=computeAF(orig,1,orig-1); e.flags.PF=calcParity(v); return true; } // DEC r16
+    if (op >= 0x40 && op <= 0x47) { const r=op-0x40; const orig=getReg16(r); const v=(orig+1)&0xFFFF; recordAlu(e,'INC',orig,1,true,v); setReg16(r,v); updFlags(v,true); e.flags.OF=orig===0x7FFF?1:0; e.flags.AF=computeAF(orig,1,orig+1); e.flags.PF=calcParity(v); return true; } // INC r16
+    if (op >= 0x48 && op <= 0x4F) { const r=op-0x48; const orig=getReg16(r); const v=(orig-1)&0xFFFF; recordAlu(e,'DEC',orig,1,true,v); setReg16(r,v); updFlags(v,true); e.flags.OF=orig===0x8000?1:0; e.flags.AF=computeAF(orig,1,orig-1); e.flags.PF=calcParity(v); return true; } // DEC r16
     if (op === 0xFE) {
         // Host callback used by the BIOS stubs: FE 38 <id>. (FE /7 is undefined on the 8086.)
         if (readMem8(e, calcPhys(e.reg.CS, e.reg.IP)) === 0x38) {
@@ -296,14 +316,14 @@ const executeBinaryStep = (e, ctx) => {
             return true;
         }
         const m=modrmDec(); const orig=rmRd(m,false);
-        if (m.reg===0) { const res=orig+1; rmWr(m,false,res); updFlags(res,false); e.flags.OF=orig===0x7F?1:0; e.flags.AF=computeAF(orig,1,res); e.flags.PF=calcParity(res); }
-        else if (m.reg===1) { const res=orig-1; rmWr(m,false,res); updFlags(res,false); e.flags.OF=orig===0x80?1:0; e.flags.AF=computeAF(orig,1,res); e.flags.PF=calcParity(res); }
+        if (m.reg===0) { const res=orig+1; recordAlu(e,'INC',orig,1,false,res); rmWr(m,false,res); updFlags(res,false); e.flags.OF=orig===0x7F?1:0; e.flags.AF=computeAF(orig,1,res); e.flags.PF=calcParity(res); }
+        else if (m.reg===1) { const res=orig-1; recordAlu(e,'DEC',orig,1,false,res); rmWr(m,false,res); updFlags(res,false); e.flags.OF=orig===0x80?1:0; e.flags.AF=computeAF(orig,1,res); e.flags.PF=calcParity(res); }
         return true;
     }
     if (op === 0xFF) {
         const m=modrmDec();
-        if(m.reg===0) { const orig=rmRd(m,true); const res=orig+1; rmWr(m,true,res); updFlags(res,true); e.flags.OF=orig===0x7FFF?1:0; e.flags.AF=computeAF(orig,1,res); e.flags.PF=calcParity(res); }
-        else if(m.reg===1) { const orig=rmRd(m,true); const res=orig-1; rmWr(m,true,res); updFlags(res,true); e.flags.OF=orig===0x8000?1:0; e.flags.AF=computeAF(orig,1,res); e.flags.PF=calcParity(res); }
+        if(m.reg===0) { const orig=rmRd(m,true); const res=orig+1; recordAlu(e,'INC',orig,1,true,res); rmWr(m,true,res); updFlags(res,true); e.flags.OF=orig===0x7FFF?1:0; e.flags.AF=computeAF(orig,1,res); e.flags.PF=calcParity(res); }
+        else if(m.reg===1) { const orig=rmRd(m,true); const res=orig-1; recordAlu(e,'DEC',orig,1,true,res); rmWr(m,true,res); updFlags(res,true); e.flags.OF=orig===0x8000?1:0; e.flags.AF=computeAF(orig,1,res); e.flags.PF=calcParity(res); }
         else if(m.reg===2||m.reg===4){ const target=rmRd(m,true); if(m.reg===2) push16(e, e.reg.IP); e.reg.IP=target; } // CALL/JMP near r/m — operand is read before the push
         else if(m.reg===3||m.reg===5){ // CALL/JMP far [m] — the register form is undefined and ignored
             if (m.mod!==3) {
@@ -379,7 +399,7 @@ const executeBinaryStep = (e, ctx) => {
         const dst = dir ? regVal : rmVal;
         const src = dir ? rmVal : regVal;
 
-        const r = aluCompute(aluOp, dst, src, isWord, e.flags.CF);
+        const r = executeAlu(e, aluOp, dst, src, isWord);
         applyAluFlags(e, r);
         if (r.write) {
             if (dir) { if (isWord) setReg16(m.reg, r.res); else setReg8(m.reg, r.res); }
@@ -395,7 +415,7 @@ const executeBinaryStep = (e, ctx) => {
         const imm = isWord ? fetch16() : fetch8();
         const dst = isWord ? getReg16(0) : getReg8(0);
 
-        const r = aluCompute(aluOp, dst, imm, isWord, e.flags.CF);
+        const r = executeAlu(e, aluOp, dst, imm, isWord);
         applyAluFlags(e, r);
         if (r.write) { if (isWord) setReg16(0, r.res); else setReg8(0, r.res); }
         return true;
@@ -410,7 +430,7 @@ const executeBinaryStep = (e, ctx) => {
         const dst = rmRd(m, isWord);
         const aluOp = m.reg;
 
-        const r = aluCompute(aluOp, dst, imm, isWord, e.flags.CF);
+        const r = executeAlu(e, aluOp, dst, imm, isWord);
         applyAluFlags(e, r);
         if (r.write) rmWr(m, isWord, r.res);
         return true;
@@ -422,6 +442,7 @@ const executeBinaryStep = (e, ctx) => {
         const v1 = rmRd(m, isWord);
         const v2 = isWord ? getReg16(m.reg) : getReg8(m.reg);
         const res = v1 & v2;
+        recordAlu(e, 'TEST', v1, v2, isWord, res);
         updFlags(res, isWord); e.flags.CF = 0; e.flags.OF = 0; e.flags.PF = calcParity(res);
         return true;
     }
@@ -453,6 +474,7 @@ const executeBinaryStep = (e, ctx) => {
         const imm = isWord ? fetch16() : fetch8();
         const dst = isWord ? e.reg.AX : (e.reg.AX & 0xFF);
         const res = dst & imm;
+        recordAlu(e, 'TEST', dst, imm, isWord, res);
         updFlags(res, isWord); e.flags.CF = 0; e.flags.OF = 0; e.flags.PF = calcParity(res);
         return true;
     }
@@ -464,14 +486,18 @@ const executeBinaryStep = (e, ctx) => {
             const imm = isWord ? fetch16() : fetch8();
             const v1 = rmRd(m, isWord);
             const res = v1 & imm;
+            recordAlu(e, 'TEST', v1, imm, isWord, res);
             updFlags(res, isWord); e.flags.CF = 0; e.flags.OF = 0; e.flags.PF = calcParity(res);
         } else if (m.reg === 2) { 
             const v = rmRd(m, isWord);
-            rmWr(m, isWord, (~v) & (isWord ? 0xFFFF : 0xFF));
+            const res = (~v) & (isWord ? 0xFFFF : 0xFF);
+            recordAlu(e, 'NOT', v, null, isWord, res);
+            rmWr(m, isWord, res);
         } else if (m.reg === 3) {
             const signBit = isWord ? 0x8000 : 0x80;
             const v = rmRd(m, isWord);
             const res = (0 - v) & (isWord ? 0xFFFF : 0xFF);
+            recordAlu(e, 'NEG', v, null, isWord, res);
             rmWr(m, isWord, res); updFlags(res, isWord);
             e.flags.CF = v === 0 ? 0 : 1; e.flags.PF = calcParity(res);
             e.flags.OF = v === signBit ? 1 : 0;
@@ -624,6 +650,7 @@ const executeBinaryStep = (e, ctx) => {
         // Undocumented 8086 SETMO (D0/D1 /6) and SETMOC (D2/D3 /6, only when CL != 0): set every bit.
         if (m.reg === 6 && !is186) {
             if (count > 0) {
+                recordAlu(e, 'SETMO', rmRd(m, isWord), null, isWord, isWord ? 0xFFFF : 0xFF);
                 rmWr(m, isWord, isWord ? 0xFFFF : 0xFF);
                 e.flags.CF = 0; e.flags.OF = 0; e.flags.AF = 0; e.flags.SF = 1; e.flags.ZF = 0; e.flags.PF = 1;
             }
@@ -633,6 +660,7 @@ const executeBinaryStep = (e, ctx) => {
         if (count > 0) {
             let val = rmRd(m, isWord);
             const origVal = val;
+            const carryIn = e.flags.CF;
             const msbMask = isWord ? 0x8000 : 0x80;
             const nextMsbMask = isWord ? 0x4000 : 0x40;
             const maxVal = isWord ? 0xFFFF : 0xFF;
@@ -648,6 +676,7 @@ const executeBinaryStep = (e, ctx) => {
                 else if (m.reg === 5) { e.flags.CF = lsb ? 1 : 0; val = (val >> 1) & maxVal; }
                 else if (m.reg === 7) { e.flags.CF = lsb ? 1 : 0; val = (val & msbMask) | ((val >> 1) & (maxVal >> 1)); }
             }
+            recordAlu(e, SHIFT_NAMES[m.reg], origVal, count, isWord, val, m.reg === 2 || m.reg === 3 ? carryIn : null);
             rmWr(m, isWord, val);
             // SHL/SHR/SAR (m.reg 4–7) affect ZF/SF/PF; rotates (0–3) leave them alone.
             if (m.reg >= 4) { updFlags(val, isWord); e.flags.PF = calcParity(val); }
@@ -749,7 +778,7 @@ const executeBinaryStep = (e, ctx) => {
                 }
                 e.reg.DI = (e.reg.DI + dir) & 0xFFFF;
                 // CMPS/SCAS: full SUB-style flag set (ZF/SF/PF/CF/OF/AF).
-                applyAluFlags(e, aluCompute(7, v1, v2, isWord, 0));
+                applyAluFlags(e, executeAlu(e, 7, v1, v2, isWord, op === 0xA6 || op === 0xA7 ? 'CMPS' : 'SCAS'));
             }
         };
 

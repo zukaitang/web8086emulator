@@ -1,19 +1,19 @@
-// NASM-style integer expressions: tokenizer, precedence-climbing parser and evaluator.
+// MASM-style integer expressions: tokenizer, precedence-climbing parser and evaluator.
 //
-//   numbers   : 123  0x1F  1Fh  0b101  101b  0o17  17q  'A'  'AB' (little-endian, up to 4 chars)
-//   symbols   : labels / EQU names (case-insensitive), $ (current address), $$ (section base)
-//   operators : unary + - ~ !   * / // % %%   + -   << >>   &   ^   |        (lowest precedence last)
+//   numbers   : 123  1Fh  101b  17o  'A'  'AB' (little-endian, up to 4 chars)
+//   symbols   : labels / EQU names (case-insensitive), $ (current address)
+//   operators : unary + - NOT   * / MOD   + -   SHL SHR   AND XOR OR
 //
 // An expression that references a symbol the table does not know yet evaluates to
 // { value: 0, unresolved: true } instead of failing, so callers can defer it to a later pass.
 
 const BINARY_LEVELS = [
-    ['|'],
-    ['^'],
-    ['&'],
-    ['<<', '>>'],
+    ['OR', '|'],
+    ['XOR', '^'],
+    ['AND', '&'],
+    ['SHL', 'SHR'],
     ['+', '-'],
-    ['*', '/', '//', '%', '%%'],
+    ['*', '/', 'MOD'],
 ];
 
 const isDigit = (c) => c >= '0' && c <= '9';
@@ -23,14 +23,11 @@ const isIdentChar = (c) => /[A-Za-z0-9_.$#@~?]/.test(c);
 const parseNumberToken = (word, text) => {
     const w = word.toLowerCase();
     let m;
-    if ((m = /^0x([0-9a-f]+)$/.exec(w))) return parseInt(m[1], 16);
     if ((m = /^([0-9][0-9a-f]*)h$/.exec(w))) return parseInt(m[1], 16);
-    if ((m = /^0b([01]+)$/.exec(w))) return parseInt(m[1], 2);
     if ((m = /^([01]+)b$/.exec(w))) return parseInt(m[1], 2);
-    if ((m = /^0o([0-7]+)$/.exec(w))) return parseInt(m[1], 8);
     if ((m = /^([0-7]+)[oq]$/.exec(w))) return parseInt(m[1], 8);
-    if ((m = /^0d([0-9]+)$/.exec(w))) return parseInt(m[1], 10);
-    if ((m = /^([0-9]+)d?$/.exec(w))) return parseInt(m[1], 10);
+    if ((m = /^([0-9]+)d$/.exec(w))) return parseInt(m[1], 10);
+    if ((m = /^([0-9]+)$/.exec(w))) return parseInt(m[1], 10);
     throw new Error(`Invalid number '${word}' in expression: ${text}`);
 };
 
@@ -69,14 +66,14 @@ const tokenize = (text) => {
         if (isIdentStart(c)) {
             let j = i + 1;
             while (j < text.length && isIdentChar(text[j])) j++;
-            tokens.push({ t: 'sym', name: text.slice(i, j).toUpperCase() });
+            const name = text.slice(i, j).toUpperCase();
+            tokens.push(['AND', 'OR', 'XOR', 'SHL', 'SHR', 'NOT', 'MOD'].includes(name)
+                ? { t: 'op', op: name } : { t: 'sym', name });
             i = j;
             continue;
         }
 
-        const two = text.slice(i, i + 2);
-        if (['<<', '>>', '//', '%%'].includes(two)) { tokens.push({ t: 'op', op: two }); i += 2; continue; }
-        if ('+-*/%&|^~!()'.includes(c)) { tokens.push({ t: 'op', op: c }); i++; continue; }
+        if ('+-*/()'.includes(c)) { tokens.push({ t: 'op', op: c }); i++; continue; }
 
         throw new Error(`Unexpected character '${c}' in expression: ${text}`);
     }
@@ -97,7 +94,7 @@ export const parseExpression = (text, qualify = (n) => n) => {
 
     const parseUnary = () => {
         const tok = peek();
-        if (isOp(tok, ['+', '-', '~', '!'])) {
+        if (isOp(tok, ['+', '-', 'NOT'])) {
             pos++;
             return { t: 'un', op: tok.op, a: parseUnary() };
         }
@@ -140,16 +137,15 @@ const applyBinary = (op, a, b) => {
         case '+': return a + b;
         case '-': return a - b;
         case '*': return a * b;
-        case '/': case '//': case '%': case '%%':
+        case '/': case 'MOD':
             if (b === 0) throw new Error('Division by zero in expression');
-            if (op === '/') return Math.floor(a / b);   // NASM '/' is unsigned division
-            if (op === '//') return Math.trunc(a / b);  // '//' is signed division
-            return a % b;                               // '%' / '%%' modulo (unsigned / signed)
-        case '<<': return a * 2 ** b;
-        case '>>': return Math.floor(a / 2 ** b);
-        case '&': return a & b;
-        case '|': return a | b;
-        case '^': return a ^ b;
+            if (op === '/') return Math.floor(a / b);
+            return a % b;
+        case 'SHL': return a * 2 ** b;
+        case 'SHR': return Math.floor(a / 2 ** b);
+        case 'AND': return a & b;
+        case 'OR': return a | b;
+        case 'XOR': return a ^ b;
         default: throw new Error(`Unknown operator ${op}`);
     }
 };
@@ -174,7 +170,7 @@ export const evaluate = (ast, env) => {
             }
             case 'un': {
                 const a = walk(n.a);
-                const v = n.op === '-' ? -a.v : n.op === '~' ? ~a.v : n.op === '!' ? (a.v ? 0 : 1) : a.v;
+                const v = n.op === '-' ? -a.v : n.op === 'NOT' ? ~a.v : a.v;
                 return { v, u: a.u };
             }
             case 'bin': {

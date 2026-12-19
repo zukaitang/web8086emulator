@@ -7,5 +7,5 @@ export default defineConfig({
     react(),
     tailwindcss(),
   ],
-  base: '/emulator-8086-js/', 
+  base: '/web8086emulator/',
 })

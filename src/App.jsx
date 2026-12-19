@@ -7,7 +7,7 @@ import { DiskDevice } from './devices/DiskDevice.js';
 import { KeyboardDevice } from './devices/KeyboardDevice.js';
 import { PIC8259Device } from './devices/PIC8259Device.js';
 import {
-    ADDR_SPACE, SECTOR_SIZE, FLOPPY_SIZE,
+    ADDR_SPACE,
     VGA_BASE, VGA_COLS, VGA_ROWS,
     toHex, calcPhys,
     readMem8, writeMem8Safe,
@@ -18,7 +18,7 @@ import {
 import { resetMachine, startProgram, bootFromDisk as loadBootSector, hasBootSignature, BOOT_LOAD_ADDR } from './Machine.js';
 import { BDA, getCursor, setCursor, refreshTicks, wb } from './bios/bda.js';
 import { installRom } from './bios/rom.js';
-import { enqueueKey } from './bios/int16.js';
+import { enqueueKey, readKeyboardQueue, clearKeyboardQueue } from './bios/int16.js';
 
 // ==========================================
 // 1. CONSTANTS & UTILITIES
@@ -39,10 +39,19 @@ const FRAME_TIME_BUDGET_MS = 12;    // never block the UI thread for longer than
 const MAX_FRAME_DELTA_MS = 50;      // clamp after tab switches so the CPU does not "catch up" in one burst
 
 const DEFAULT_CODE = `ORG 100h
+ASSUME CS:CODE, DS:DATA
 
-    mov ax, 0xB800
+DATA SEGMENT WORD PUBLIC 'DATA'
+hello8086 DW 0C48h, 0E65h, 0A6Ch, 0B6Ch, 096Fh, 0020h, 0D38h, 0C30h, 0E38h, 0A36h
+DATA ENDS
+
+CODE SEGMENT PARA PUBLIC 'CODE'
+start:
+    mov ax, DATA
+    mov ds, ax          ; DS points to the data segment
+    mov ax, 0B800h
 	mov es, ax         ; ES points to Video RAM
-	mov si, hello8086  ; SI points to source data
+	mov si, OFFSET hello8086  ; SI points to source data
 	mov di, 1990       ; DI points to center of screen (Row 12, Column 35)
 	mov cx, 10         ; Loop 10 times (10 characters)
 
@@ -53,58 +62,29 @@ print_loop:
 	loop print_loop
 	hlt
 
-hello8086:
-	dw 0x0C48 ; 'H' (Light Red)
-	dw 0x0E65 ; 'e' (Yellow)
-	dw 0x0A6C ; 'l' (Light Green)
-	dw 0x0B6C ; 'l' (Light Cyan)
-	dw 0x096F ; 'o' (Light Blue)
-	dw 0x0020 ; ' ' (Space)
-	dw 0x0D38 ; '8' (Light Magenta)
-	dw 0x0C30 ; '0' (Light Red)
-	dw 0x0E38 ; '8' (Yellow)
-	dw 0x0A36 ; '6' (Light Green)
+CODE ENDS
+END start
 `;
 
 // ==========================================
 // 2. UI SUB-COMPONENTS
 // ==========================================
 
-function HeaderControls({ isRunning, initAudio, bootFromDisk, assemble, handleReset, toggleRun, stepUI, loadStateFromJson, saveStateToJson, speedId, setSpeedId }) {
+function HeaderControls({ isRunning, assemble, handleReset, toggleRun, stepUI, speedId, setSpeedId }) {
     return (
-        <div className="flex flex-col md:flex-row justify-between items-center bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-2xl">
-            <div className="flex items-center space-x-4">
-                <div className="w-12 h-12 bg-gradient-to-br from-blue-600 to-indigo-800 rounded-xl flex items-center justify-center shadow-lg shadow-indigo-500/20">
-                    <span className="font-bold text-white text-xl">OS</span>
+        <div className="flex flex-col md:flex-row justify-between items-center bg-slate-900 px-3 py-2 rounded-xl border border-slate-800 shadow-lg">
+            <div className="flex items-center gap-3">
+                <div className="w-10 h-10 bg-gradient-to-br from-blue-600 to-indigo-800 rounded-lg flex items-center justify-center shadow-lg shadow-indigo-500/20">
+                    <span className="font-bold text-white text-lg">WS</span>
                 </div>
                 <div>
-                    <h1 className="text-xl font-bold text-white tracking-tight">8086 EMULATOR</h1>
+                    <h1 className="project-title text-lg font-bold text-white tracking-tight">WEB 8086 EMULATOR</h1>
                     <p className="text-[10px] text-slate-400 uppercase tracking-widest">
                         1MB RAM MAP | Engine: <span className="ml-1 text-fuchsia-400 font-bold">X86 HARDWARE</span>
                     </p>
                 </div>
             </div>
-            <div className="flex flex-wrap gap-2 mt-4 md:mt-0 justify-center items-center">
-                <a
-                    href="https://github.com/daohainam/emulator-8086-js"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="group px-4 py-2 rounded-lg text-sm font-bold border border-amber-400/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 hover:border-amber-300/70 transition-all shadow-lg"
-                    title="Star this project on GitHub"
-                    aria-label="Star emulator-8086-js on GitHub"
-                >
-                    <span className="inline-flex items-center gap-1">
-                        <span aria-hidden="true">☆</span>
-                        Star on GitHub
-                    </span>
-                </a>
-                <label className="px-4 py-2 bg-fuchsia-600 hover:bg-fuchsia-500 text-white rounded-lg text-sm font-bold shadow-lg transition-all active:scale-95 cursor-pointer flex items-center">
-                    <span className="mr-1">📥</span> Load from JSON
-                    <input type="file" accept=".json" className="hidden" onChange={loadStateFromJson} disabled={isRunning} />
-                </label>
-                <button onClick={saveStateToJson} disabled={isRunning} className="px-4 py-2 bg-fuchsia-700 hover:bg-fuchsia-600 text-white rounded-lg text-sm font-bold shadow-lg transition-all active:scale-95 disabled:opacity-50">💾 Save to JSON</button>
-                <button onClick={initAudio} className="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-lg text-sm font-bold transition-all active:scale-95">🔊 Audio</button>
-                <button onClick={bootFromDisk} disabled={isRunning} className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-sm font-bold shadow-lg transition-all active:scale-95 disabled:opacity-50">🚀 Boot</button>
+            <div className="flex flex-wrap gap-2 mt-2 md:mt-0 justify-center items-center">
                 <button onClick={assemble} disabled={isRunning} className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-sm font-bold shadow-lg transition-all active:scale-95 disabled:opacity-50">Assemble</button>
                 <button onClick={handleReset} className="px-4 py-2 bg-slate-600 hover:bg-slate-500 text-white rounded-lg text-sm font-bold shadow-lg transition-all active:scale-95">🔄 Reset</button>
                 <label className="flex items-center gap-2 px-3 py-2 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-300" title="Emulated CPU speed">
@@ -122,24 +102,56 @@ function HeaderControls({ isRunning, initAudio, bootFromDisk, assemble, handleRe
     );
 }
 
-function CodeEditor({ code, setCode, orgOffset, setOrgOffset, cpuModel, setCpuModel }) {
+function ToolSidebar({ isRunning, initAudio, bootFromDisk, loadStateFromJson, saveStateToJson, eng, hasBootSig, speakerRef, collapsed, setCollapsed, theme, setTheme, orgOffset, setOrgOffset, cpuModel, setCpuModel }) {
+    const actionClass = `w-full flex items-center gap-3 rounded-lg px-3 py-3 text-sm font-bold transition-colors ${collapsed ? 'justify-center' : ''}`;
+    return (
+        <aside className={`flex h-full min-h-0 flex-col overflow-y-auto rounded-xl border border-slate-800 bg-slate-900 p-2 shadow-xl transition-[width] ${collapsed ? 'w-16' : 'w-48'}`}>
+            <button onClick={() => setCollapsed(v => !v)} className="mb-3 flex h-10 shrink-0 items-center justify-center rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700" title={collapsed ? 'Expand toolbar' : 'Collapse toolbar'} aria-label={collapsed ? 'Expand toolbar' : 'Collapse toolbar'}>
+                {collapsed ? '☰' : '☰　Collapse'}
+            </button>
+            <div className="shrink-0 space-y-2">
+                <label title="Load state from JSON" className={`${actionClass} cursor-pointer bg-fuchsia-600 text-white hover:bg-fuchsia-500`}><span>📥</span>{!collapsed && <span>Load JSON</span>}<input type="file" accept=".json" className="hidden" onChange={loadStateFromJson} disabled={isRunning} /></label>
+                <button onClick={saveStateToJson} disabled={isRunning} title="Save to JSON" className={`${actionClass} bg-fuchsia-700 text-white hover:bg-fuchsia-600 disabled:opacity-50`}><span>💾</span>{!collapsed && <span>Save JSON</span>}</button>
+                <button onClick={initAudio} title="Audio" className={`${actionClass} bg-slate-700 text-white hover:bg-slate-600`}><span>🔊</span>{!collapsed && <span>Audio</span>}</button>
+                <button onClick={bootFromDisk} disabled={isRunning} title="Boot from disk" className={`${actionClass} bg-rose-600 text-white hover:bg-rose-500 disabled:opacity-50`}><span>🚀</span>{!collapsed && <span>Boot</span>}</button>
+            </div>
+            <div className="mt-auto shrink-0 space-y-3">
+                {!collapsed && <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                    <div className="mb-2 text-[9px] font-bold uppercase text-slate-500">Assembler</div>
+                    <div className="space-y-1 text-[10px]">
+                        <label className="flex items-center justify-between gap-2">
+                            <span>ORG</span>
+                            <input type="text" value={orgOffset} onChange={ev => setOrgOffset(ev.target.value)} className="w-20 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-amber-400 text-center font-bold focus:outline-none focus:border-amber-500" />
+                        </label>
+                        <label className="flex items-center justify-between gap-2" title="Instruction set fallback when the source has no CPU directive">
+                            <span>CPU</span>
+                            <select value={cpuModel} onChange={ev => setCpuModel(ev.target.value)} className="w-20 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-amber-400 font-bold focus:outline-none focus:border-amber-500">
+                                <option value="8086">8086</option>
+                                <option value="186">80186</option>
+                            </select>
+                        </label>
+                    </div>
+                </div>}
+                {!collapsed && <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                    <div className="mb-2 text-[9px] font-bold uppercase text-slate-500">BIOS Status</div>
+                    <div className="space-y-1 text-[10px]"><div className="flex justify-between gap-2"><span>CPU:</span><span className={eng.current.halted ? 'text-amber-400' : 'text-slate-300'}>{eng.current.cpuModel === '186' ? '80186' : '8086'}{eng.current.halted ? ' · idle' : ''}</span></div><div className="flex justify-between gap-2"><span>Boot Sig:</span><span className={hasBootSig ? 'text-emerald-500' : 'text-red-500'}>{hasBootSig ? '0xAA55' : 'MISSING'}</span></div><div className="flex justify-between gap-2"><span>Audio:</span><span className={speakerRef.current?.beeping ? 'text-amber-400' : 'text-slate-600'}>{speakerRef.current?.beeping ? 'ON' : 'OFF'}</span></div></div>
+                </div>}
+                <button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} className={actionClass + ' bg-slate-800 text-slate-200 hover:bg-slate-700'}>
+                    <span>{theme === 'dark' ? '☀️' : '🌙'}</span>{!collapsed && <span>{theme === 'dark' ? 'Light theme' : 'Dark theme'}</span>}
+                </button>
+                {!collapsed && <a href="https://github.com/daohainam/web8086emulator" target="_blank" rel="noopener noreferrer" title="Star this project on GitHub" className="block rounded-lg border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-center text-xs font-bold text-amber-200 hover:bg-amber-500/20">☆ Star on GitHub</a>}
+            </div>
+        </aside>
+    );
+}
+
+function CodeEditor({ code, setCode }) {
     const [maximized, setMaximized] = React.useState(false);
     const inner = (
-        <div className={maximized ? "fixed inset-0 z-50 flex flex-col bg-slate-900" : "bg-slate-900 rounded-xl border border-slate-800 overflow-hidden shadow-xl flex flex-col h-[500px] lg:h-[740px]"}>
-            <div className="bg-slate-950/50 px-4 py-3 border-b border-slate-800 flex justify-between items-center z-20 relative">
-                <h2 className="text-sm font-bold text-indigo-400 uppercase">Boot Code / Assembler</h2>
+        <div className={maximized ? "fixed inset-0 z-50 flex flex-col bg-slate-900" : "bg-slate-900 rounded-xl border border-slate-800 overflow-hidden shadow-xl flex flex-col h-full min-h-0"}>
+            <div className="bg-slate-950/50 px-4 py-2 border-b border-slate-800 flex justify-between items-center z-20 relative">
+                <h2 className="text-[10px] font-bold text-fuchsia-400 uppercase tracking-widest font-mono">SOURCE CODE</h2>
                 <div className="flex items-center space-x-4 text-[10px]">
-                    <div className="flex items-center space-x-2">
-                        <span className="text-slate-500">ORG (Origin):</span>
-                        <input type="text" value={orgOffset} onChange={ev => setOrgOffset(ev.target.value)} className="w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-amber-400 text-center font-bold focus:outline-none focus:border-amber-500" />
-                    </div>
-                    <div className="flex items-center space-x-2" title="Instruction set: strict 8086, or 80186 additions (PUSHA, ENTER, shift by imm8, ...). A 'cpu 186' line in the source also selects 186.">
-                        <span className="text-slate-500">CPU:</span>
-                        <select value={cpuModel} onChange={ev => setCpuModel(ev.target.value)} className="bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-amber-400 font-bold focus:outline-none focus:border-amber-500">
-                            <option value="8086">8086</option>
-                            <option value="186">80186</option>
-                        </select>
-                    </div>
                     <label className="px-2 py-1 bg-slate-700 hover:bg-slate-600 text-slate-200 rounded cursor-pointer transition-all active:scale-95">
                         📂 Load .asm
                         <input type="file" accept=".asm,.s,.txt" className="hidden" onChange={e => {
@@ -217,12 +229,12 @@ function VGAMonitor({ memory, cs, ip, cursorX, cursorY }) {
     );
 }
 
-function KeyboardPanel({ keyboardDevice, forceRender }) {
+function KeyboardPanel({ eng, forceRender }) {
     const inputRef = React.useRef(null);
-    const buffer = keyboardDevice ? keyboardDevice.buffer : [];
+    const buffer = readKeyboardQueue(eng.current);
 
     const handleClear = () => {
-        if (keyboardDevice) keyboardDevice.buffer = [];
+        clearKeyboardQueue(eng.current);
         forceRender();
     };
 
@@ -234,25 +246,26 @@ function KeyboardPanel({ keyboardDevice, forceRender }) {
     };
 
     return (
-        <div className="bg-slate-900 rounded-xl border border-slate-800 overflow-hidden shadow-xl">
-            <div className="bg-slate-950/50 px-4 py-2 border-b border-slate-800 flex justify-between items-center">
-                <h2 className="text-[10px] font-bold text-cyan-500 uppercase tracking-widest font-mono">⌨ Keyboard Buffer</h2>
-                <div className="flex items-center gap-2">
-                    <span className="text-[10px] text-slate-500 font-mono">{buffer.length}/16 entries</span>
+        <div className="flex min-h-[150px] flex-1 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900 shadow-xl">
+            <div className="bg-slate-950/50 px-2 py-2 border-b border-slate-800 flex shrink-0 justify-between items-center gap-1 whitespace-nowrap">
+                <h2 className="text-[10px] font-bold text-fuchsia-400 uppercase tracking-widest font-mono">Keyboard Buffer</h2>
+                <div className="flex items-center gap-1">
+                    <span className="text-[10px] text-slate-500 font-mono" title="16 slots, 15 usable">{buffer ? buffer.length + '/15' : '—'}</span>
                     <button
                         onClick={handleClear}
-                        className="px-2 py-0.5 text-[10px] bg-slate-700 hover:bg-red-700 text-slate-200 rounded transition-colors font-bold"
+                        disabled={!buffer?.length}
+                        className="px-2 py-0.5 text-[10px] bg-slate-700 hover:bg-red-700 text-slate-200 rounded transition-colors font-bold disabled:opacity-50"
                     >Clear</button>
                 </div>
             </div>
 
             {/* Text input — type here to send keys to the emulator */}
-            <div className="px-3 py-2 border-b border-slate-800 flex items-center gap-2">
+            <div className="px-2 py-2 border-b border-slate-800 flex shrink-0 items-center gap-2">
                 <span className="text-[10px] text-slate-500 font-mono whitespace-nowrap">Type here:</span>
                 <input
                     ref={inputRef}
                     type="text"
-                    className="flex-1 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-[12px] text-emerald-300 font-mono focus:outline-none focus:border-cyan-500 placeholder-slate-600"
+                    className="min-w-0 flex-1 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-[12px] text-emerald-300 font-mono focus:outline-none focus:border-cyan-500 placeholder-slate-600"
                     placeholder="click and type…"
                     data-kbd-capture="true"
                     onKeyDown={onInputKeyDown}
@@ -262,26 +275,28 @@ function KeyboardPanel({ keyboardDevice, forceRender }) {
             </div>
 
             {/* Buffer contents table */}
-            <div className="overflow-y-auto max-h-36 font-mono text-[10px]">
-                {buffer.length === 0 ? (
+            <div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto font-mono text-[10px]">
+                {buffer === null ? (
+                    <div className="px-4 py-3 text-slate-600 italic">Queue unavailable</div>
+                ) : buffer.length === 0 ? (
                     <div className="px-4 py-3 text-slate-600 italic">(empty)</div>
                 ) : (
                     <table className="w-full">
-                        <thead>
+                        <thead className="sticky top-0 bg-slate-900">
                             <tr className="text-slate-500 border-b border-slate-800">
-                                <th className="px-3 py-1 text-left font-bold">#</th>
-                                <th className="px-3 py-1 text-left font-bold">Char</th>
-                                <th className="px-3 py-1 text-left font-bold">Scan</th>
-                                <th className="px-3 py-1 text-left font-bold">ASCII</th>
+                                <th className="px-1 py-1 text-left font-bold">#</th>
+                                <th className="px-1 py-1 text-left font-bold">ASCII</th>
+                                <th className="px-1 py-1 text-left font-bold">Scan</th>
+                                <th className="px-1 py-1 text-left font-bold">Char</th>
                             </tr>
                         </thead>
                         <tbody>
                             {buffer.map((entry, i) => (
                                 <tr key={i} className="border-b border-slate-800/50 hover:bg-slate-800/40">
-                                    <td className="px-3 py-0.5 text-slate-500">{i}</td>
-                                    <td className="px-3 py-0.5 text-amber-400">0x{entry.char.toString(16).padStart(2,'0').toUpperCase()}</td>
-                                    <td className="px-3 py-0.5 text-blue-400">0x{entry.scan.toString(16).padStart(2,'0').toUpperCase()}</td>
-                                    <td className="px-3 py-0.5 text-emerald-400">
+                                    <td className="px-1 py-0.5 text-slate-500">{i}</td>
+                                    <td className="px-1 py-0.5 text-amber-400">0x{entry.char.toString(16).padStart(2,'0').toUpperCase()}</td>
+                                    <td className="px-1 py-0.5 text-blue-400">0x{entry.scan.toString(16).padStart(2,'0').toUpperCase()}</td>
+                                    <td className="px-1 py-0.5 text-emerald-400">
                                         {entry.char >= 32 && entry.char <= 126 ? `'${String.fromCharCode(entry.char)}'` : '·'}
                                     </td>
                                 </tr>
@@ -531,8 +546,22 @@ function FloppyDiskViewer({ floppyMemory, onLoadFloppy }) {
     );
 }
 
-function MemoryViewer({ title = "Memory View", getMemByte, memSegStr, setMemSegStr, memOffStr, setMemOffStr, hasToggle = false, isToggled = false, onToggle, onMemoryChange, isRunning, onLoadMemory }) {
+const MEMORY_ROW_MIN_HEIGHT = 16;
+// Header (36px), panel borders (2px), and body padding (12px).
+const MEMORY_PANEL_CHROME = 50;
+
+function MemoryViewer({ title = "Memory View", getMemByte, memSegStr, setMemSegStr, memOffStr, setMemOffStr, hasToggle = false, isToggled = false, onToggle, onMemoryChange, isRunning, onLoadMemory, className, fixedRows, rowHeight }) {
     const [maximized, setMaximized] = React.useState(false);
+    const [visibleRows, setVisibleRows] = React.useState(8);
+    const contentRef = React.useRef(null);
+    React.useEffect(() => {
+        if (maximized || fixedRows || !contentRef.current) return undefined;
+        const observer = new ResizeObserver(([entry]) => {
+            setVisibleRows(Math.max(8, Math.floor((entry.contentRect.height + 0.1) / rowHeight)));
+        });
+        observer.observe(contentRef.current);
+        return () => observer.disconnect();
+    }, [maximized, fixedRows, rowHeight]);
     const seg = parseInt(memSegStr.replace(/0x/i, ''), 16) || 0;
     const off = parseInt(memOffStr.replace(/0x/i, ''), 16) || 0;
 
@@ -561,7 +590,7 @@ function MemoryViewer({ title = "Memory View", getMemByte, memSegStr, setMemSegS
     };
 
     const rows = [];
-    const rowCount = maximized ? 32 : 8;
+    const rowCount = maximized ? 32 : (fixedRows || visibleRows);
     for (let r = 0; r < rowCount; r++) { 
         const rowOff = (off + r * 16) & 0xFFFF;
         const rowPhys = calcPhys(seg, rowOff);
@@ -582,28 +611,28 @@ function MemoryViewer({ title = "Memory View", getMemByte, memSegStr, setMemSegS
                         onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur(); }}
                         onFocus={(e) => e.target.select()}
                         disabled={isRunning}
-                        className={`w-[2ch] p-0 m-0 border-none bg-transparent text-center outline-none focus:bg-slate-700 focus:text-white rounded-sm cursor-text disabled:cursor-default ${val !== 0 ? "text-amber-400" : "text-slate-600"}`}
+                        className="memory-byte m-0 border-none bg-transparent text-center text-amber-400 outline-none focus:bg-slate-700 focus:text-white rounded-sm cursor-text disabled:cursor-default"
                     />
                 );
                 chars.push((val >= 32 && val <= 126) ? String.fromCharCode(val) : '.');
             } else {
-                bytes.push(<span key={c} className="text-red-900/50 w-[2ch] inline-block text-center select-none font-bold">--</span>);
+                bytes.push(<span key={c} className="memory-byte text-red-900/50 inline-block text-center select-none font-bold">--</span>);
                 chars.push('.');
             }
         }
         
         rows.push(
-            <div key={r} className="flex space-x-3 items-center whitespace-nowrap">
+            <div key={r} className="memory-row flex space-x-3 items-center whitespace-nowrap">
                 <span className="text-blue-400 w-[14ch] shrink-0 select-none">{toHex(seg)}:{toHex(rowOff)}</span>
-                <span className="flex-1 flex justify-between tracking-widest">{bytes}</span>
+                <span className="flex-1 flex justify-between">{bytes}</span>
                 <span className="text-emerald-500 w-[16ch] shrink-0 text-right whitespace-pre">{chars.join('')}</span>
             </div>
         );
     }
 
     return (
-        <div className={maximized ? "fixed inset-0 z-50 flex flex-col bg-slate-900" : "bg-slate-900 rounded-xl border border-slate-800 flex flex-col overflow-hidden shadow-xl h-[230px]"}>
-            <div className="bg-slate-950/50 px-4 py-2 border-b border-slate-800 flex justify-between items-center">
+        <div className={maximized ? "fixed inset-0 z-50 flex flex-col bg-slate-900" : ("memory-viewer bg-slate-900 rounded-xl border border-slate-800 flex flex-col overflow-hidden shadow-xl " + (className || ""))}>
+            <div className="h-9 shrink-0 bg-slate-950/50 px-4 border-b border-slate-800 flex justify-between items-center">
                 <div className="flex items-center space-x-3">
                     <h2 className="text-[10px] font-bold text-fuchsia-400 uppercase tracking-widest font-mono">{title}</h2>
                     {hasToggle && (
@@ -631,71 +660,110 @@ function MemoryViewer({ title = "Memory View", getMemByte, memSegStr, setMemSegS
                     </button>
                 </div>
             </div>
-            <div className="p-3 font-mono text-[11px] bg-slate-950/50 flex flex-col space-y-1.5 overflow-x-auto custom-scrollbar flex-1">
+            <div ref={contentRef} className="memory-viewer-body font-mono text-[11px] bg-slate-950/50 flex flex-col overflow-auto custom-scrollbar flex-1">
                 {rows}
             </div>
         </div>
     );
 }
 
-function RegistersPanel({ eng, isRunning, handleRegChange, handleFlagChange, packFlags, hasBootSig, ioLogs, prevRegs, speakerRef }) {
-    const e = eng.current;
-    const prev = prevRegs;
-    const [logMaximized, setLogMaximized] = React.useState(false);
+function RegisterCard({ name, value, changed, isRunning, onChange }) {
     return (
-        <div className="bg-slate-900 rounded-xl border border-slate-800 p-3 shadow-xl flex flex-col">
-            <div className="flex justify-between items-center mb-3 border-b border-slate-800 pb-1">
-                <h2 className="text-xs font-bold text-slate-400 uppercase font-mono tracking-tighter">Registers</h2>
-                <span className="text-[9px] text-slate-500 italic">Editable</span>
-            </div>
-            <div className="space-y-1 text-xs mb-3">
-                {["AX", "BX", "CX", "DX", "SI", "DI", "SP", "BP", "CS", "DS", "SS", "ES", "IP"].map(reg => {
-                    const changed = prev && prev.reg[reg] !== e.reg[reg];
-                    return (
-                        <div key={reg} className="flex justify-between items-center font-mono">
-                            <span className={changed ? "text-yellow-300 font-bold" : "text-blue-400 font-bold"}>{reg}</span>
-                            <input 
-                                type="text"
-                                defaultValue={toHex(e.reg[reg])}
-                                key={`${reg}-${e.reg[reg]}`}
-                                onBlur={(ev) => handleRegChange(reg, ev.target.value)}
-                                disabled={isRunning}
-                                className={`w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-right text-[11px] focus:outline-none focus:border-emerald-500 disabled:opacity-50 ${changed ? "text-yellow-300 border-yellow-600" : "text-emerald-400"}`}
-                            />
-                        </div>
-                    );
-                })}
-            </div>
-            <div className="grid grid-cols-2 gap-1 text-[9px] uppercase font-bold border-t border-slate-800 pt-2">
-                {[["ZF","CF"],["SF","OF"],["DF","IF"],["PF","AF"]].map(([f1,f2]) => [
-                    <button key={f1} onClick={() => !isRunning && handleFlagChange(f1)} disabled={isRunning} className={`text-left transition-colors ${prev && prev.flags[f1] !== e.flags[f1] ? "text-yellow-300" : e.flags[f1] ? "text-emerald-400" : "text-slate-500"} ${!isRunning ? "hover:text-white cursor-pointer" : "cursor-default"}`}>{f1}: {e.flags[f1]}</button>,
-                    <button key={f2} onClick={() => !isRunning && handleFlagChange(f2)} disabled={isRunning} className={`text-left transition-colors ${prev && prev.flags[f2] !== e.flags[f2] ? "text-yellow-300" : e.flags[f2] ? "text-emerald-400" : "text-slate-500"} ${!isRunning ? "hover:text-white cursor-pointer" : "cursor-default"}`}>{f2}: {e.flags[f2]}</button>
-                ])}
-            </div>
-            
-            <div className="mt-2 text-[11px] font-mono text-center text-fuchsia-400 bg-slate-950/80 py-1 rounded border border-slate-800">
-                {packFlags(e).toString(2).padStart(16, '0').replace(/(.{4})/g, '$1 ').trim()}
-            </div>
-            
-            <div className="mt-4 pt-4 border-t border-slate-800">
-                <div className="text-[9px] font-bold text-slate-500 uppercase mb-2">BIOS Status</div>
-                <div className="text-[10px] space-y-1">
-                    <div className="flex justify-between"><span>CPU:</span> <span className={e.halted ? "text-amber-400" : "text-slate-300"}>{e.cpuModel === '186' ? '80186' : '8086'}{e.halted ? ' · idle (HLT)' : ''}</span></div>
-                    <div className="flex justify-between"><span>Boot Sig:</span> <span className={hasBootSig ? "text-emerald-500" : "text-red-500"}>{hasBootSig ? "0xAA55" : "MISSING"}</span></div>
-                    <div className="flex justify-between"><span>Audio:</span> <span className={speakerRef.current?.beeping ? "text-amber-400" : "text-slate-600"}>{speakerRef.current?.beeping ? "ON" : "OFF"}</span></div>
-                </div>
-            </div>
+        <label className={'register-card' + (changed ? ' register-card--changed' : '')}>
+            <span className="register-card-label">{name}</span>
+            <input
+                key={name + '-' + value}
+                aria-label={name + ' register'}
+                type="text"
+                maxLength={6}
+                defaultValue={toHex(value).slice(2)}
+                disabled={isRunning}
+                onFocus={ev => ev.target.select()}
+                onBlur={ev => onChange(name, ev.target.value)}
+                onKeyDown={ev => { if (ev.key === 'Enter') ev.target.blur(); }}
+                className="register-value"
+            />
+        </label>
+    );
+}
 
-            <div className={logMaximized ? "fixed inset-0 z-50 flex flex-col bg-slate-900 text-[10px] font-mono" : "mt-4 pt-4 border-t border-slate-800 text-[10px] font-mono"}>
-                <div className={`flex justify-between items-center ${logMaximized ? "px-3 py-2 border-b border-slate-800" : "mb-1"}`}>
-                    <span className="text-slate-400 font-bold">System Logs:</span>
-                    <button onClick={() => setLogMaximized(m => !m)} className="px-2 py-0.5 bg-slate-700 hover:bg-slate-600 text-slate-200 rounded transition-all active:scale-95 text-[11px]" title={logMaximized ? 'Restore' : 'Maximize'}>
-                        {logMaximized ? '↙ Restore' : '↗ Max'}
-                    </button>
+function AluReadout({ entry }) {
+    if (!entry) return <div className="register-readout"><span className="register-caption">ALU</span><span className="register-empty">No operation yet</span></div>;
+    const hex = value => (value >>> 0).toString(16).toUpperCase().padStart(entry.bits / 4, '0');
+    const symbols = { ADD: '+', ADC: '+', SUB: '−', SBB: '−', CMP: '−', CMPS: '−', SCAS: '−', AND: '&', TEST: '&', OR: '|', XOR: '^', INC: '+', DEC: '−' };
+    const shifts = ['ROL', 'ROR', 'RCL', 'RCR', 'SHL', 'SHR', 'SAR'];
+    let expression;
+    if (symbols[entry.operation]) {
+        const carry = entry.carry === null ? '' : ' ' + symbols[entry.operation] + ' CF(' + entry.carry + ')';
+        expression = hex(entry.lhs) + ' ' + symbols[entry.operation] + ' ' + hex(entry.rhs) + carry + ' = ' + hex(entry.result);
+    } else if (shifts.includes(entry.operation)) {
+        const carry = entry.carry === null ? '' : ' CF=' + entry.carry;
+        expression = hex(entry.lhs) + ', ' + entry.rhs + carry + ' = ' + hex(entry.result);
+    } else {
+        expression = hex(entry.lhs) + ' → ' + hex(entry.result);
+    }
+    return <div className="register-readout">
+        <span className="register-caption">{'ALU · ' + entry.operation + ' · ' + entry.bits + ' bit'}</span>
+        <span className="register-equation">{expression}</span>
+    </div>;
+}
+
+function RegistersPanel({ eng, isRunning, handleRegChange, handleFlagChange, packFlags, prevRegs }) {
+    const e = eng.current;
+    const card = name => <RegisterCard key={name} name={name} value={e.reg[name]} changed={!!prevRegs && prevRegs.reg[name] !== e.reg[name]} isRunning={isRunning} onChange={handleRegChange} />;
+    const flags = ['CF', 'PF', 'AF', 'ZF', 'SF', 'OF', 'TF', 'IF', 'DF'];
+    const address = toHex(calcPhys(e.reg.CS, e.reg.IP), 5).slice(2);
+    return (
+        <section className="register-panel">
+            <div className="bg-slate-950/50 px-4 py-2 border-b border-slate-800">
+                <h2 className="text-[10px] font-bold text-fuchsia-400 uppercase tracking-widest font-mono">Registers</h2>
+            </div>
+            <div className="register-panel-content">
+            <div className="register-section">
+                <h3 className="register-section-title register-biu">BIU <span>Bus Interface Unit</span></h3>
+                <div className="register-grid-four">{['CS', 'DS', 'SS', 'ES'].map(card)}</div>
+                <div className="register-address-row">
+                    {card('IP')}
+                    <div className="register-readout">
+                        <span className="register-caption">Address adder</span>
+                        <span className="register-equation">{toHex(e.reg.CS).slice(2) + ':' + toHex(e.reg.IP).slice(2) + ' → ' + address}</span>
+                    </div>
                 </div>
-                <div className={`overflow-y-auto text-emerald-400/70 custom-scrollbar ${logMaximized ? "flex-1 p-3" : "h-40 mt-1"}`}>
-                    {ioLogs.map((log, i) => <div key={i}>{">"} {log}</div>)}
+            </div>
+            <div className="register-section">
+                <h3 className="register-section-title register-eu">EU <span>Execution Unit</span></h3>
+                <div className="register-grid-four">{['AX', 'BX', 'CX', 'DX'].map(card)}</div>
+                <div className="register-grid-four">{['SP', 'BP', 'SI', 'DI'].map(card)}</div>
+                <AluReadout entry={e.lastAlu} />
+            </div>
+            <div className="register-section">
+                <h3 className="register-section-title register-flags">FLAGS <span>Flag Register</span></h3>
+                <div className="register-grid-three">
+                    {flags.map(flag => <button key={flag} type="button" disabled={isRunning} aria-pressed={!!e.flags[flag]}
+                        onClick={() => handleFlagChange(flag)}
+                        className={'register-flag' + (e.flags[flag] ? ' register-flag--set' : '') + (prevRegs && prevRegs.flags[flag] !== e.flags[flag] ? ' register-flag--changed' : '')}>
+                        {flag} <strong>{e.flags[flag]}</strong>
+                    </button>)}
                 </div>
+                <div className="register-snapshot" aria-label="16-bit FLAGS snapshot">
+                    {packFlags(e).toString(2).padStart(16, '0').replace(/(.{4})/g, '$1 ').trim()}
+                </div>
+            </div>
+            </div>
+        </section>
+    );
+}
+
+function SystemLogs({ ioLogs }) {
+    const [maximized, setMaximized] = React.useState(false);
+    return (
+        <div className={maximized ? "fixed inset-0 z-50 flex flex-col bg-slate-900 text-[10px] font-mono" : "flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900 text-[10px] font-mono shadow-xl"}>
+            <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/50 px-4 py-2">
+                <h2 className="text-[10px] font-bold text-fuchsia-400 uppercase tracking-widest font-mono">SYSTEM LOGS</h2>
+                <button onClick={() => setMaximized(v => !v)} className="rounded bg-slate-700 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-600">{maximized ? '↙ Restore' : '↗ Max'}</button>
+            </div>
+            <div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto px-3 py-2 text-emerald-400/70">
+                {ioLogs.map((log, i) => <div key={i}>{">"} {log}</div>)}
             </div>
         </div>
     );
@@ -744,12 +812,31 @@ export default function Emulator8086() {
     const [memSegStr, setMemSegStr] = useState("0x0000"); 
     const [memOffStr, setMemOffStr] = useState("0x0000");
     const [showMem2, setShowMem2] = useState(false);
+    const [memoryRowHeight, setMemoryRowHeight] = useState(MEMORY_ROW_MIN_HEIGHT);
+    const memoryWorkspaceRef = useRef(null);
     const [mem2SegStr, setMem2SegStr] = useState("0xB800"); 
     const [mem2OffStr, setMem2OffStr] = useState("0x0000");
     
     const [speedId, setSpeedId] = useState('477');
+    const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+    const [theme, setTheme] = useState(() => localStorage.getItem('web8086emulator-theme') || 'dark');
     const [, setTick] = useState(0);
     const forceRender = () => setTick(t => t + 1);
+    useEffect(() => {
+        const workspace = memoryWorkspaceRef.current;
+        if (!workspace) return undefined;
+        const observer = new ResizeObserver(([entry]) => {
+            const gap = parseFloat(getComputedStyle(workspace).rowGap) || 0;
+            // Use the space available to two panels in both layouts.
+            const height = (entry.contentRect.height - 2 * MEMORY_PANEL_CHROME - gap) / 16;
+            setMemoryRowHeight(Math.max(MEMORY_ROW_MIN_HEIGHT, Math.floor(height * 100) / 100));
+        });
+        observer.observe(workspace);
+        return () => observer.disconnect();
+    }, []);
+    useEffect(() => {
+        localStorage.setItem('web8086emulator-theme', theme);
+    }, [theme]);
 
     // Logs live in a ref (a bus OUT can fire thousands of times per frame); the panel re-renders once per frame.
     const ioLogsRef = useRef([]);
@@ -788,14 +875,6 @@ export default function Emulator8086() {
         forceRender();
     };
 
-    const handleLoadFloppy = useCallback((data) => {
-        const e = eng.current;
-        const len = Math.min(data.length, FLOPPY_SIZE);
-        e.floppy.set(data.subarray(0, len));
-        addLog(`Loaded ${len} bytes into Floppy A:`);
-        forceRender();
-    }, []);
-
     const handleLoadMemory = (startAddr, data, filename) => {
         const e = eng.current;
         for (let i = 0; i < data.length; i++) {
@@ -814,6 +893,7 @@ export default function Emulator8086() {
             try {
                 const state = JSON.parse(ev.target.result);
                 const en = eng.current;
+                en.lastAlu = null;
 
                 setIsRunning(false);
                 isRunningRef.current = false;
@@ -1040,7 +1120,6 @@ export default function Emulator8086() {
         if (!key) return;
         e.preventDefault(); // keep the page from scrolling / tabbing away
         enqueueKey(eng.current, key.ascii, key.scan);
-        keyboardDeviceRef.current.enqueue(key.ascii, key.scan);
         deliverScancode(key.scan);
         forceRender();
     };
@@ -1161,11 +1240,13 @@ export default function Emulator8086() {
             const fallbackOrg = parseInt(orgOffset.replace(/0x/i, ''), 16) || 0;
             const assembler = new Assembler8086();
             const binary = assembler.assemble(code, { origin: fallbackOrg, cpu: cpuModel });
-            const startIP = assembler.origin;
+            const loadOrigin = assembler.origin;
+            const startIP = assembler.entryIP;
+            const startCS = assembler.entryCS;
             resetCPU();
-            startProgram(eng.current, binary, startIP);
+            startProgram(eng.current, binary, loadOrigin, startIP, startCS);
             setCpuModel(assembler.cpu);
-            addLog(`Assembled: ${binary.length} bytes loaded at ${toHex(startIP, 4)} (CS:IP = 0000:${toHex(startIP, 4)}, CPU ${assembler.cpu === '186' ? '80186' : '8086'})`);
+            addLog(`Assembled: ${binary.length} bytes loaded at ${toHex(loadOrigin, 4)}; entry ${toHex(startCS, 4)}:${toHex(startIP, 4)} (CPU ${assembler.cpu === '186' ? '80186' : '8086'})`);
             assembler.warnings.forEach(w => addLog(`⚠ ${w}`));
             forceRender();
         } catch (err) {
@@ -1195,13 +1276,11 @@ export default function Emulator8086() {
     const cursor = getCursor(e);
 
     return (
-        <div className="min-h-screen bg-slate-950 text-slate-200 p-4 font-mono selection:bg-blue-500/30" onKeyDown={handleKeyDown} onKeyUp={handleKeyUp} tabIndex="0">
-            <div className="max-w-[1400px] mx-auto space-y-6 outline-none">
-                
+        <div data-theme={theme} className="h-screen min-w-[1480px] overflow-auto bg-slate-950 p-3 font-mono text-slate-200 selection:bg-blue-500/30" onKeyDown={handleKeyDown} onKeyUp={handleKeyUp} tabIndex="0">
+            <div className="mx-auto flex h-full min-w-[1450px] flex-col gap-3 outline-none">
                 <HeaderControls
-                    isRunning={isRunning} initAudio={initAudio}
-                    bootFromDisk={bootFromDisk} assemble={assemble} handleReset={handleReset}
-                    toggleRun={toggleRun} stepUI={stepUI} loadStateFromJson={loadStateFromJson} saveStateToJson={saveStateToJson}
+                    isRunning={isRunning} assemble={assemble} handleReset={handleReset}
+                    toggleRun={toggleRun} stepUI={stepUI}
                     speedId={speedId} setSpeedId={setSpeedId}
                 />
 
@@ -1211,14 +1290,17 @@ export default function Emulator8086() {
                     </div>
                 )}
 
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                    <div className="lg:col-span-4 space-y-4 flex flex-col">
-                        <CodeEditor code={code} setCode={setCode} orgOffset={orgOffset} setOrgOffset={setOrgOffset} cpuModel={cpuModel} setCpuModel={setCpuModel} />
+                <div className="grid min-h-min flex-1 gap-3" style={{ gridTemplateColumns: sidebarCollapsed ? '64px minmax(360px, 0.9fr) minmax(500px, 1.2fr) 260px' : '192px minmax(360px, 0.9fr) minmax(500px, 1.2fr) 260px' }}>
+                    <ToolSidebar isRunning={isRunning} initAudio={initAudio} bootFromDisk={bootFromDisk} loadStateFromJson={loadStateFromJson} saveStateToJson={saveStateToJson} eng={eng} hasBootSig={hasBootSig} speakerRef={speakerRef} collapsed={sidebarCollapsed} setCollapsed={setSidebarCollapsed} theme={theme} setTheme={setTheme} orgOffset={orgOffset} setOrgOffset={setOrgOffset} cpuModel={cpuModel} setCpuModel={setCpuModel} />
+
+                    <div className="grid min-h-0 grid-rows-[minmax(0,1fr)_minmax(130px,0.32fr)] gap-3">
+                        <CodeEditor code={code} setCode={setCode} />
+                        <SystemLogs ioLogs={ioLogsRef.current} />
                     </div>
 
-                    <div className="lg:col-span-6 space-y-4">
+                    <div className="grid min-h-min grid-rows-[auto_minmax(min-content,1fr)] gap-3">
                         <VGAMonitor memory={e.mem} cs={e.reg.CS} ip={e.reg.IP} cursorX={cursor.x} cursorY={cursor.y} />
-                        <KeyboardPanel keyboardDevice={keyboardDeviceRef.current} forceRender={forceRender} />
+                        <div ref={memoryWorkspaceRef} className="flex min-h-min flex-col gap-3" style={{ '--memory-row-height': memoryRowHeight + 'px' }}>
                         <MemoryViewer 
                             title="Memory View 1" 
                             getMemByte={getMemByteSafe} 
@@ -1226,7 +1308,7 @@ export default function Emulator8086() {
                             memOffStr={memOffStr} setMemOffStr={setMemOffStr} 
                             hasToggle={true} isToggled={showMem2} onToggle={setShowMem2}
                             onMemoryChange={handleMemoryChange} isRunning={isRunning}
-                            onLoadMemory={handleLoadMemory}
+                            onLoadMemory={handleLoadMemory} className="flex-1" fixedRows={showMem2 ? 8 : undefined} rowHeight={memoryRowHeight}
                         />
                         {showMem2 && (
                             <MemoryViewer 
@@ -1235,16 +1317,16 @@ export default function Emulator8086() {
                                 memSegStr={mem2SegStr} setMemSegStr={setMem2SegStr} 
                                 memOffStr={mem2OffStr} setMemOffStr={setMem2OffStr} 
                                 onMemoryChange={handleMemoryChange} isRunning={isRunning}
-                                onLoadMemory={handleLoadMemory}
+                                onLoadMemory={handleLoadMemory} className="flex-1" fixedRows={8} rowHeight={memoryRowHeight}
                             />
                         )}
-                        <FloppyDiskViewer floppyMemory={e.floppy} onLoadFloppy={handleLoadFloppy} />
-                        <DiskViewer diskMemory={e.disk} />
+                        </div>
                     </div>
 
-                    <div className="lg:col-span-2 space-y-4">
-                        <RegistersPanel eng={eng} isRunning={isRunning} handleRegChange={handleRegChange} handleFlagChange={handleFlagChange} packFlags={packFlags} hasBootSig={hasBootSig} ioLogs={ioLogsRef.current} prevRegs={prevRegsRef.current} speakerRef={speakerRef} />
-                        <IOPortPanel bus={busRef.current} addLog={addLog} />
+                    <div className="workspace-right-column flex min-h-0 flex-col gap-3 overflow-y-auto">
+                        <div className="shrink-0"><RegistersPanel eng={eng} isRunning={isRunning} handleRegChange={handleRegChange} handleFlagChange={handleFlagChange} packFlags={packFlags} prevRegs={prevRegsRef.current} /></div>
+                        <div className="shrink-0"><IOPortPanel bus={busRef.current} addLog={addLog} /></div>
+                        <KeyboardPanel eng={eng} forceRender={forceRender} />
                     </div>
                 </div>
             </div>

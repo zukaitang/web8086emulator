@@ -12,7 +12,7 @@ PRINT_LOOP:
     LODSB           ; Load next character from [DS:SI] into AL
     MOV ES:[DI], AL ; Write ASCII char to video memory
     INC DI
-    MOV BYTE [ES:DI], 0Eh ; Write attribute (Yellow on Black)
+    MOV BYTE PTR [ES:DI], 0Eh ; Write attribute (Yellow on Black)
     INC DI
     LOOP PRINT_LOOP ; Repeat for all characters
 

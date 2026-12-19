@@ -5,6 +5,29 @@ import { BDA, KBD_BUF_START_OFF, KBD_BUF_END_OFF, rb, rw, ww } from './bda.js';
 const BDA_SEG_PHYS = 0x400;
 
 const advance = (offset) => (offset + 2 >= KBD_BUF_END_OFF ? KBD_BUF_START_OFF : offset + 2);
+const validOffset = (offset) => offset >= KBD_BUF_START_OFF && offset < KBD_BUF_END_OFF && (offset - KBD_BUF_START_OFF) % 2 === 0;
+
+/** Read pending BIOS keys in FIFO order, or null if the pointers are invalid. */
+export const readKeyboardQueue = (e) => {
+    const head = rw(e, BDA.KBD_HEAD);
+    const tail = rw(e, BDA.KBD_TAIL);
+    if (!validOffset(head) || !validOffset(tail)) return null;
+    const keys = [];
+    for (let offset = head; offset !== tail; offset = advance(offset)) {
+        const word = rw(e, BDA_SEG_PHYS + offset);
+        keys.push({ char: word & 0xFF, scan: word >> 8 });
+    }
+    return keys;
+};
+
+/** Discard pending BIOS keys without changing the keyboard controller queue. */
+export const clearKeyboardQueue = (e) => {
+    const head = rw(e, BDA.KBD_HEAD);
+    const tail = rw(e, BDA.KBD_TAIL);
+    if (!validOffset(head) || !validOffset(tail)) return false;
+    ww(e, BDA.KBD_HEAD, tail);
+    return true;
+};
 
 export const keyAvailable = (e) => rw(e, BDA.KBD_HEAD) !== rw(e, BDA.KBD_TAIL);
 

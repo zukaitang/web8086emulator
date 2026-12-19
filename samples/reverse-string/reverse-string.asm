@@ -6,10 +6,10 @@ start:
     mov ds, ax       ; DS trỏ tới đoạn dữ liệu của chương trình
 
     ; 2. Tính toán độ dài chuỗi
-    mov si, message
+    mov si, OFFSET message
     xor cx, cx       ; Xóa CX để đếm độ dài
 count_loop:
-    cmp byte [si], 0 ; Kiểm tra ký tự kết thúc (null terminator)
+    cmp byte PTR [si], 0 ; Kiểm tra ký tự kết thúc (null terminator)
     je found_end
     inc si
     inc cx
@@ -29,7 +29,7 @@ reverse_print:
     
     ; Ghi vào bộ nhớ video
     mov [es:di], al         ; Ghi ký tự ASCII
-    mov byte [es:di+1], 07h ; Thuộc tính màu: Chữ trắng trên nền đen
+    mov byte PTR [es:di+1], 07h ; Thuộc tính màu: Chữ trắng trên nền đen
     
     dec si           ; Lùi con trỏ chuỗi về trước
     add di, 2        ; Tiến con trỏ video lên (2 byte mỗi ký tự)

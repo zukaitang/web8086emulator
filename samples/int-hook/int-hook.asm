@@ -7,41 +7,41 @@ ORG 100h
     xor ax, ax
     mov es, ax                      ; ES = segment of the interrupt vector table (0000h)
 
-    mov ax, [es:0x10*4]             ; save the original INT 10h vector (offset, segment)
+    mov ax, [es:10h*4]             ; save the original INT 10h vector (offset, segment)
     mov [old_ip], ax
-    mov ax, [es:0x10*4+2]
+    mov ax, [es:10h*4+2]
     mov [old_cs], ax
 
     cli
-    mov word [es:0x10*4], hook      ; install our handler
-    mov [es:0x10*4+2], cs
+    mov word PTR [es:10h*4], hook      ; install our handler
+    mov [es:10h*4+2], cs
     sti
 
-    mov si, msg
+    mov si, OFFSET msg
 print:
     lodsb
     cmp al, 0
     je restore
-    mov ah, 0x0E                    ; teletype output -- goes through the hook first
+    mov ah, 0Eh                    ; teletype output -- goes through the hook first
     int 10h
     jmp print
 
 restore:
     cli
     mov ax, [old_ip]                ; put the BIOS vector back
-    mov [es:0x10*4], ax
+    mov [es:10h*4], ax
     mov ax, [old_cs]
-    mov [es:0x10*4+2], ax
+    mov [es:10h*4+2], ax
     sti
 
     mov al, [calls]                 ; the hook saw one call per character
     add al, '0'
-    mov ah, 0x0E
+    mov ah, 0Eh
     int 10h
     hlt
 
 hook:
-    inc byte [cs:calls]
+    inc byte PTR [cs:calls]
     pushf                           ; fake an INT so the BIOS handler can IRET back to us
     call far [cs:old_ip]
     iret

@@ -31,7 +31,7 @@ const runSample = (dir, { keys = [], maxSteps = 100000 } = {}) => {
     const asm = new Assembler8086();
     const bin = asm.assemble(fs.readFileSync(path.join(SAMPLES, dir, file), 'utf8'), { origin: 0x100 });
     const e = makeMachine();
-    startProgram(e, bin, asm.origin);
+    startProgram(e, bin, asm.origin, asm.entryIP, asm.entryCS);
     for (const [ascii, scan] of keys) enqueueKey(e, ascii, scan);
     let steps = 0;
     while (steps < maxSteps && executeStep(e, {})) steps++;
@@ -59,14 +59,14 @@ describe('bundled samples', () => {
         const { e } = runSample('keyboard', { keys: [[0x68, 0x23], [0x69, 0x17]], maxSteps: 20000 });
         expect(screenRows(e)[1]).toBe('> hi');
     });
-    it('bootsector assembles to 512 bytes ending in the 0xAA55 signature and prints its banner', () => {
+    it('bootsector assembles to 512 bytes ending in the 0AA55h signature and prints its banner', () => {
         const file = fs.readdirSync(path.join(SAMPLES, 'bootsector')).find((f) => f.endsWith('.asm'));
         const bin = new Assembler8086().assemble(fs.readFileSync(path.join(SAMPLES, 'bootsector', file), 'utf8'));
         expect(bin.length).toBe(512);
         expect([bin[510], bin[511]]).toEqual([0x55, 0xAA]);
         const { e, halted } = runSample('bootsector');
         expect(halted).toBe(true);
-        expect(screenRows(e)[0]).toBe('WELCOME TO EMULATOR-8086-JS COMPUTER');
+        expect(screenRows(e)[0]).toBe('WELCOME TO WEB8086EMULATOR COMPUTER');
     });
 
     it('int-hook counts INT 10h calls through a guest hook and chains to the BIOS', () => {
@@ -86,7 +86,7 @@ describe('bundled samples', () => {
         bus.register(pic);
         const e = makeMachine();
         resetMachine(e, { bus });
-        startProgram(e, bin, asm.origin);
+        startProgram(e, bin, asm.origin, asm.entryIP, asm.entryCS);
         const ctx = { bus, pic, keyboard };
 
         // Run until the CPU goes to sleep in HLT waiting for IRQ1.
