@@ -1,6 +1,6 @@
 # 8086 Emulator
 
-<https://daohainam.github.io/web8086emulator/>
+<https://zukaitang.github.io/web8086emulator/>
 
 A browser-based Intel 8086 CPU emulator with an integrated MASM-compatible 8086 assembler, hardware binary decoder, debugger, BIOS and VGA text mode display. Built with React and Vite.
 
@@ -50,27 +50,30 @@ Use `SINGLESTEP_LIMIT=200` for a quick run and `SINGLESTEP_MIN_PASS` to change t
 
 ## Assembly Syntax
 
-The assembler (`src/Assembler8086.js`, with `src/asm/`) supports a practical MASM-compatible 8086 subset. It emits a flat binary; it is not a MASM linker and does not create relocatable EXE files.
+The assembler (`src/Assembler8086.js`, with `src/asm/`) uses MASM syntax for a practical 8086 subset. NASM syntax and preprocessing are unsupported. The assembler emits a flat binary and does not create relocatable EXE files.
 
 ```asm
-.MODEL TINY
-.CODE
 ORG 100h
+ASSUME CS:CODE, DS:DATA
+
+DATA SEGMENT
+msg DB 'Hello'
+DATA ENDS
+
+CODE SEGMENT
 start:
-    mov ax, 0B800h
-    mov es, ax
-    xor di, di
+    mov ax, DATA
+    mov ds, ax
     mov si, OFFSET msg
     mov cx, 5
+    mov bx, 0007h
 again:
     lodsb
-    mov es:[di], al
-    inc di
-    mov BYTE PTR es:[di], 0Eh
-    inc di
+    mov ah, 0Eh
+    int 10h
     loop again
     hlt
-msg DB 'Hello', 0
+CODE ENDS
 END start
 ```
 
@@ -82,7 +85,7 @@ END start
 - Expressions: arithmetic, shifts, and MASM word operators `AND`, `OR`, `XOR`, `NOT`, `SHL`, `SHR`; `$` means the current assembly address.
 - Numbers: `0FFh`, `255`, `101b`, `17o`, and character constants.
 
-Named segments are placed in source order at paragraph boundaries in one image. A segment name in an immediate expression, such as `mov ax, DATA`, evaluates to its paragraph address. `OFFSET label` and memory references to a named data label use the label's offset within its segment. Initialize DS explicitly before accessing data in another segment. `END label` starts execution at the label's CS:IP. `ASSUME` mappings are checked as declarations only; they do not set segment registers. `.MODEL`, `.STACK`, procedures and segment attributes do not invoke a linker, reserve a runtime stack, or create relocations. Unsupported NASM directives and unsupported MASM features are reported as errors.
+Named segments are placed in source order at paragraph boundaries in one image. A segment name in an immediate expression, such as `mov ax, DATA`, evaluates to its paragraph address. `OFFSET label` and memory references to a named data label use the label's offset within its segment. Initialize DS explicitly before accessing data in another segment. `END label` starts execution at the label's CS:IP. `ASSUME` mappings are checked as declarations and do not set segment registers. `.MODEL`, `.STACK`, `.DATA` and `.CODE` are accepted as shorthand declarations and do not create separate segments. Use `SEGMENT` and `ENDS` when segment addresses are needed. Procedure markers and segment attributes do not invoke a linker, reserve a runtime stack, or create relocations. DOS services such as `INT 21h` are not provided. Unsupported NASM directives and unsupported MASM features are reported as errors.
 
 Data labels carry their declared type, so `mov ax, value` reads a word and `mov ax, OFFSET value` loads its address. For register-indirect memory such as `[BX]`, an instruction's other register operand supplies the size; use `BYTE PTR` or `WORD PTR` when it cannot be inferred.
 
@@ -184,7 +187,7 @@ emulator — click the VGA screen or the "Type here" field first.
 
 ## UI Overview
 
-- **ORG (Origin):** Used as the load address when the source has no `ORG` directive. An `ORG` in the source (including the bracketed `[ORG ...]` form, with or without a trailing comment) always takes precedence.
+- **ORG (Origin):** Used as the load address when the source has no `ORG` directive. A MASM `ORG 100h` directive in the source takes precedence over this setting. An `ORG` after emitted bytes can advance the address and pads the image with zeros.
 - **CPU:** `8086` or `80186`. A `cpu 186` line in the source selects 186 when you assemble.
 - **Speed:** 4.77 MHz, 10 MHz or Max.
 - **Memory viewer:** Shows 8 rows × 16 bytes at any segment:offset; bytes are editable; a second viewer can be toggled on
